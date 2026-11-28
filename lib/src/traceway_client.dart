@@ -1465,6 +1465,18 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     return true;
   }
 
+  /// Leaving the foreground is the session's last activity: a session the
+  /// app is killed in ends then, after its last replay segment. The session,
+  /// its counters and memory peak are stored, and the server told of the
+  /// counters if they changed. A return marks activity again.
+  void _leaveForeground() {
+    guarded('session leaves', () => _sessions?.leftForeground());
+    if (guardedOr('session save', false, _saveSession)) {
+      unawaited(guardedAsync('logs flush', () => _logSink?.forceFlush()));
+    }
+    unawaited(guardedAsync('state save', _store.flush));
+  }
+
   /// The segment a trip to the background cut is counted once it is
   /// encoded: the server learns of it while the app is still alive.
   Future<void> _saveSessionAfterReplay() async {
@@ -3087,15 +3099,15 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       // About to leave: the last segment is cut while the app is still in
       // the foreground, where the platform's video encoder works.
       guarded('replay inactive', _replay.onInactive);
+      // Leaving starts here. A slow device may stop the app before it is
+      // told it is paused, so the session is stored now too.
+      _leaveForeground();
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       guarded('replay pause', _replay.onPaused);
-      // Leaving the foreground is the session's last activity: a session
-      // the app is killed in ends then, after its last replay segment.
-      guarded('session leaves', () => _sessions?.leftForeground());
       // The session and its memory peak are stored before the metrics are
       // sent: the process may not live to see the answer.
-      guarded('session save', _saveSession);
+      _leaveForeground();
       if (_options.captureMetrics && _started) {
         unawaited(
             guardedAsync('metrics flush', () => _metrics.flush(final_: true)));

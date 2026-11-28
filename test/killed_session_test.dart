@@ -113,6 +113,25 @@ void main() {
         greaterThanOrEqualTo(200));
   });
 
+  test(
+      'leaving starts at inactive: a slow device stopped before paused '
+      'still ends the session then, with its memory peak', () async {
+    final (h, session) = await sessionWithReplay();
+    h.client.markActivity();
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    final left = DateTime.now().millisecondsSinceEpoch;
+    h.client.didChangeAppLifecycleState(AppLifecycleState.inactive);
+    // Stopped here, before paused.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final disk = _read(state);
+    expect(disk['session']['id'], session);
+    expect(disk['session']['lastActivityMs'], greaterThanOrEqualTo(left));
+    final memory =
+        disk.entries.singleWhere((e) => e.key.startsWith('metricsMemory:'));
+    expect(memory.value['s'], session);
+    expect(_of(h, 'traceway.session.update', session), isNotEmpty);
+  });
+
   test('a flush sends the counters, and only when they changed', () async {
     final (h, session) = await sessionWithReplay();
     await h.client.flush();
