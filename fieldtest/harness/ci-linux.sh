@@ -15,12 +15,14 @@ relaunch=()
 evidence=()
 [ "${FM_EVIDENCE:-false}" = "true" ] && evidence=(--evidence "${relaunch[@]}")
 echo "runner: $(nproc) cores, $(free -m | awk '/Mem:/ {print $2}') MB; $(python3 --version); node $(node --version)"
+fps=()
+[ -n "${FM_FPS:-}" ] && fps=(--fps "$FM_FPS")
 status=0
 python3 $H proof-off --results "$RESULTS" || status=1
 case "$FM_MODE" in
   smoke)
-    python3 $H --display "$D" run "${common[@]}" --scenario S6 --variant stream-img --evidence "${relaunch[@]}" || status=1
-    python3 $H --display "$D" block "${common[@]}" --scenario S1 --variants off,off2 --block 1 --seed "$FM_SEED" || status=1
+    python3 $H --display "$D" run "${common[@]}" --scenario S6 --variant stream-img --evidence "${relaunch[@]}" "${fps[@]}" || status=1
+    python3 $H --display "$D" block "${common[@]}" --scenario S1 --variants off,off2 --block 1 --seed "$FM_SEED" "${fps[@]}" || status=1
     ;;
   plan)
     # One warm-up block (flagged warmup), then the repetitions, per scenario.
@@ -30,7 +32,7 @@ case "$FM_MODE" in
         warmup=()
         [ "$block" = 0 ] && warmup=(--warmup)
         python3 $H --display "$D" block "${common[@]}" --scenario "$scenario" --variants "$FM_VARIANTS" \
-          --block "$block" --seed "$FM_SEED" "${warmup[@]}" "${evidence[@]}" || status=1
+          --block "$block" --seed "$FM_SEED" "${warmup[@]}" "${evidence[@]}" "${fps[@]}" || status=1
       done
     done
     ;;

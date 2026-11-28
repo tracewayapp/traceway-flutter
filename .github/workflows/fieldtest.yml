@@ -48,6 +48,10 @@ on:
         description: 'Evidence runs: a session inactivity timeout of this many seconds, and a launch of the app after it expired, so the SDK ends the killed session (0: off)'
         type: string
         default: '45'
+      fps:
+        description: 'The capture rate the app asks the SDK for (fmFps); empty: the SDK default'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -73,6 +77,7 @@ jobs:
       FM_EVIDENCE: ${{ inputs.evidence }}
       FM_SEED: ${{ inputs.seed }}
       FM_RELAUNCH: ${{ inputs.relaunch }}
+      FM_FPS: ${{ inputs.fps }}
     steps:
       - uses: actions/checkout@v4
 
@@ -160,6 +165,7 @@ jobs:
       FM_EVIDENCE: ${{ inputs.evidence }}
       FM_SEED: ${{ inputs.seed }}
       FM_RELAUNCH: ${{ inputs.relaunch }}
+      FM_FPS: ${{ inputs.fps }}
       FM_XVFB: /usr/bin/Xvfb
       FM_DISPLAY: ':78'
     steps:
