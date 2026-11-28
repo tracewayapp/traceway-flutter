@@ -444,6 +444,10 @@ void main() {
         ..start();
       focus.requestFocus();
       await tester.pump();
+      // A frame with the field focused and its text as it was, as there is
+      // on a device between the tap and the first key.
+      tester.binding.scheduleFrame();
+      await tester.pump();
       expect(recorder.keystrokes, 0);
       // What the keyboard does to the field.
       controller.text = 'a';
