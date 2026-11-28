@@ -24,7 +24,8 @@ texts against `shared/labels.json`, and that every id of `shared/ids.json` is on
 The workflow is started by hand (`gh workflow run fieldtest.yml -f mode=build|smoke|plan -f targets=both|android|linux ...`)
 and uses no secrets. It has two jobs: `android-emulator` (an API 34 emulator, `ci-android.sh`) and `linux-xvfb` (the
 Linux desktop build on Xvfb with Mesa's software renderer, `ci-linux.sh`, the same `fmh.py` as on a workstation, with
-`--tools fieldtest/shared`, `--capture` and platform `flutter-linux@ci`). On each runner the gateway runs in capture
+`--tools fieldtest/shared`, `--capture` and platform `flutter-linux@ci`; plan mode with scenario `S0` runs its startup
+procedure, every variant from a cold process, 10 times). On each runner the gateway runs in capture
 mode and the captured requests come back as the workflow artifact (`fieldtest-flutter-android-<run>`,
 `fieldtest-flutter-linux-<run>`): `out/ledger/` is the gateway's ledger, `out/<campaign>/<platform>/` the run
 folders. They are forwarded into a Traceway instance and checked afterwards with the field test's shared tools

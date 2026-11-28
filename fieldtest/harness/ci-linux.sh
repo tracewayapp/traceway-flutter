@@ -28,6 +28,15 @@ case "$FM_MODE" in
     # One warm-up block (flagged warmup), then the repetitions, per scenario.
     IFS=, read -ra scenarios <<< "$FM_SCENARIOS"
     for scenario in "${scenarios[@]}"; do
+      if [ "$scenario" = S0 ]; then
+        # The startup procedure (03-MEASUREMENT.md section 4): every variant
+        # from a cold process, in a seeded order, FM_STARTUP_REPS times.
+        for rep in $(seq 1 "${FM_STARTUP_REPS:-10}"); do
+          python3 $H --display "$D" startup "${common[@]}" --variants "$FM_VARIANTS" --block "$rep" \
+            --seed "$FM_SEED" || status=1
+        done
+        continue
+      fi
       for block in $(seq 0 "$FM_REPETITIONS"); do
         warmup=()
         [ "$block" = 0 ] && warmup=(--warmup)
