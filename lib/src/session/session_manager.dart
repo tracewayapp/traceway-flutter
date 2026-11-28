@@ -67,6 +67,16 @@ class SessionManager {
   /// be killed before it runs again.
   void persist() => _persist();
 
+  /// The app left the foreground: that is the session's last activity, so
+  /// a session that ends while the app is away ends when it left (and
+  /// covers what was recorded until then), and its inactivity counts from
+  /// then. Stored at once.
+  void leftForeground() {
+    if (_session == null) return;
+    _lastActivityMs = _now();
+    _persist();
+  }
+
   /// Next index for a replay segment of this session.
   int nextSegmentIndex() {
     final index = _segmentIndex++;

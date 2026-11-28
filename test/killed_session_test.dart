@@ -96,6 +96,23 @@ void main() {
     expect(memory.value['b'], greaterThan(0));
   });
 
+  test('leaving the foreground is the session\'s last activity', () async {
+    final (h, session) = await sessionWithReplay();
+    h.client.markActivity();
+    final tapped = DateTime.now().millisecondsSinceEpoch;
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    final left = DateTime.now().millisecondsSinceEpoch;
+    toBackground(h);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    // A session the app is killed in ends when it left, after its last
+    // replay segment, not at the last tap.
+    final stored = _read(state)['session'] as Map;
+    expect(stored['id'], session);
+    expect(stored['lastActivityMs'], greaterThanOrEqualTo(left));
+    expect((stored['lastActivityMs'] as int) - tapped,
+        greaterThanOrEqualTo(200));
+  });
+
   test('a flush sends the counters, and only when they changed', () async {
     final (h, session) = await sessionWithReplay();
     await h.client.flush();
