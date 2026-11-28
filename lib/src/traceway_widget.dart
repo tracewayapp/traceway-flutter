@@ -20,6 +20,7 @@ import 'traceway_interaction.dart';
 import 'traceway_log_level.dart';
 import 'traceway_options.dart';
 import 'traceway_screen_capture_mode.dart';
+import 'wireframe/capture_pacer.dart';
 import 'wireframe/wireframe_recorder.dart';
 
 class Traceway extends StatefulWidget {
@@ -418,7 +419,7 @@ class _TracewayState extends State<Traceway> {
         _wireframeRecorder = WireframeRecorder(
           rootKey: _repaintBoundaryKey,
           maxFrames: client.options.maxBufferFrames.clamp(2, 100000),
-          fps: client.options.fps.clamp(1, 59),
+          fps: client.options.fps,
           debug: client.debug,
           screenName: () => client.currentScreen,
         );
@@ -435,7 +436,7 @@ class _TracewayState extends State<Traceway> {
                       maxFrames:
                           client.options.maxBufferFrames.clamp(1, 100000),
                       pixelRatio: client.options.capturePixelRatio,
-                      fps: client.options.fps.clamp(1, 59),
+                      fps: CapturePacer.clampFps(client.options.fps),
                       debug: client.debug,
                     )));
       case null:
@@ -541,6 +542,13 @@ class _TracewayState extends State<Traceway> {
   static double _slop(PointerDeviceKind kind) =>
       kind == PointerDeviceKind.mouse ? kPrecisePointerHitSlop * 4 : kTouchSlop;
 
+  /// A scroll that settles is captured, whatever the rate was during it,
+  /// so the replay ends where the list did.
+  bool _onScrollEnd(ScrollEndNotification notification) {
+    guarded('scroll end', () => _wireframeRecorder?.markDirty());
+    return false;
+  }
+
   @override
   Widget build(BuildContext context) {
     final client = _client;
@@ -551,7 +559,10 @@ class _TracewayState extends State<Traceway> {
       onPointerUp: _onPointerUp,
       onPointerCancel: _onPointerCancel,
       onPointerHover: _onPointerHover,
-      child: widget.child,
+      child: NotificationListener<ScrollEndNotification>(
+        onNotification: _onScrollEnd,
+        child: widget.child,
+      ),
     );
     if (client != null && client.recordsScreen) {
       return RepaintBoundary(key: _repaintBoundaryKey, child: listener);

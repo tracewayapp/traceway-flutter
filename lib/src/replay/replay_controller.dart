@@ -48,6 +48,9 @@ class ReplayController {
   final DateTime Function() _now;
 
   ReplaySource? _source;
+
+  /// The recorder clips come from, if one is attached.
+  ReplaySource? get source => _source;
   Mode _mode = Mode.off;
   int _maxAgeMs = 600000;
 

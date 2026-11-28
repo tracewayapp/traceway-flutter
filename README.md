@@ -527,7 +527,7 @@ void main() {
 }
 ```
 
-Frames are captured at `fps` (15) into a ring of `maxBufferFrames` frames (150, about 10 seconds), scaled by `capturePixelRatio` (0.75); a clip encodes the frames it covers, each held for as long as it was on screen, with the touches drawn on them and the masks applied. Without `TracewayVideo.register()`, video mode prints one warning that says what to add and records a wireframe; so does a platform without an encoder (Linux, Windows). The encoder plugin needs a Gradle change on Android and CocoaPods on iOS and macOS: see the [add-on's README](packages/traceway_video/README.md).
+Frames are captured at `fps` (5, at most 5) into a ring of `maxBufferFrames` frames (150, about 30 seconds), scaled by `capturePixelRatio` (0.75); a clip encodes the frames it covers, each held for as long as it was on screen, with the touches drawn on them and the masks applied. Without `TracewayVideo.register()`, video mode prints one warning that says what to add and records a wireframe; so does a platform without an encoder (Linux, Windows). The encoder plugin needs a Gradle change on Android and CocoaPods on iOS and macOS: see the [add-on's README](packages/traceway_video/README.md).
 
 ## Network requests
 
@@ -687,8 +687,8 @@ Shared with the Android and iOS SDKs, in their order, then Flutter's own:
 | `attributes` | `{}` | Attributes attached to every record, and reported to the server for remote-config targeting |
 | `screenCapture` | `false` | Record the screen: the last ~10 seconds go up with an exception, and captures can stream it (see [Session replay](#session-replay)) |
 | `replayImages` | `always` | The most a wireframe may show of images (`TracewayImagePolicy.off`, `.wifi`, `.always`), the ceiling of `replay.images` (see [Images](#images)) |
-| `fps` | `15` | Frames per second for screen capture (1–59) |
-| `maxBufferFrames` | `150` | Frames in the recording ring buffer (~10s at 15fps); the upper bound of every clip |
+| `fps` | `5` | Screen captures a second at most (1–5; more is taken as 5, 0 or less as the default). A wireframe is captured only when the screen changed, less often while its captures fall behind |
+| `maxBufferFrames` | `150` | Frames in the recording ring buffer (~30s of video at 5 fps); the upper bound of every clip |
 | `persistToDisk` | `true` | Keep SDK state and undelivered telemetry on disk across restarts |
 | `captureLogs` | `true` | Capture `package:logging` records, `Traceway.log` and every `print` / `debugPrint` |
 | `captureNetwork` | `true` | Install `HttpOverrides.global` to record every dart:io HTTP call |

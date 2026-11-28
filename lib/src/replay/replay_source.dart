@@ -1,3 +1,12 @@
+/// A source that paces its captures and reports how: the effective rate,
+/// the dropped ticks and the time per capture, as session attributes.
+abstract interface class CaptureStatsSource {
+  Map<String, Object> get captureAttributes;
+
+  /// A new session starts counting from 0.
+  void resetCaptureStats();
+}
+
 /// What the replay controller needs from a screen recorder: the video
 /// recorder (`ScreenRecorder`) or the wireframe recorder
 /// (`WireframeRecorder`). Lets tests stand in for both.
