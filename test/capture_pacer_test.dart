@@ -186,6 +186,22 @@ void main() {
       expect(pacer.stats.dropped, 2);
     });
 
+    test('a capture asked for soon still waits for the interval', () {
+      final clock = _Clock();
+      final starts = <int>[];
+      final pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        return 1000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(50);
+      pacer.markDirtySoon();
+      clock.advanceTo(199);
+      expect(starts, [0]);
+      clock.advanceTo(200);
+      expect(starts, [0, 200]);
+    });
+
     test('measures every capture', () {
       final clock = _Clock();
       late CapturePacer pacer;

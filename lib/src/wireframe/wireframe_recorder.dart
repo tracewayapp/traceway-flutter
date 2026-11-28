@@ -113,9 +113,9 @@ class WireframeRecorder
     _capture.reset();
     if (value) {
       // The frames held show what was typed: none of them may go up now.
-      // The screen is captured again, masked, at the next tick.
+      // The screen is captured again, masked, as soon as the rate allows.
       _frames.clear();
-      markDirty();
+      _captureSoon();
     }
   }
 
@@ -134,7 +134,7 @@ class WireframeRecorder
     _capture.reset();
     // The frames held show the images: none of them may go up now.
     if (value.index < previous.index) _frames.clear();
-    markDirty();
+    _captureSoon();
   }
 
   /// Whether images are drawn at all (the policy is not `off`).
@@ -155,6 +155,10 @@ class WireframeRecorder
   /// The screen may have changed: it is read at the pacer's next tick.
   void markDirty() {
     if (_running && !_paused) _pacer.markDirty();
+  }
+
+  void _captureSoon() {
+    if (_running && !_paused) _pacer.markDirtySoon();
   }
 
   @override

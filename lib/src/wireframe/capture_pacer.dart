@@ -98,6 +98,15 @@ class CapturePacer {
     if (!_reading) _arm();
   }
 
+  /// The screen must be read again as soon as the rate allows (a stricter
+  /// privacy setting dropped the frames held): a tick already due later is
+  /// timed again.
+  void markDirtySoon() {
+    _cancel?.call();
+    _cancel = null;
+    markDirty();
+  }
+
   /// Work for the capture just read goes on elsewhere: the next tick is
   /// dropped until [processingFinished].
   void processingStarted() {
