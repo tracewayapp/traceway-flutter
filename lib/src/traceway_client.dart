@@ -3108,6 +3108,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       guarded('replay pause', _replay.onPaused);
+      // Leaving the foreground is the session's last activity: a session
+      // the app is killed in ends then, after its last replay segment.
+      guarded('session leaves', () => _sessions?.leftForeground());
       // The session and its memory peak are stored before the metrics are
       // sent: the process may not live to see the answer.
       guarded('session save', _saveSession);

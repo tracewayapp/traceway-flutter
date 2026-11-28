@@ -127,6 +127,25 @@ void main() {
       expect(events.where((e) => e.startsWith('ended:')), isEmpty);
     });
 
+    test('leaving the foreground is the last activity, stored at once', () {
+      final store = StateStore(null);
+      final m = manager(store)..start();
+      final id = m.currentId!;
+      now += 60000;
+      m.markActivity();
+      now += 2000;
+      final left = now;
+      m.leftForeground();
+      expect((store.get('session') as Map)['lastActivityMs'], left);
+      // Killed in the background, and launched after the session expired.
+      m.stop();
+      now += defaultInactivityMs + 1;
+      manager(store)
+        ..start()
+        ..stop();
+      expect(events, contains('ended:$id@$left'));
+    });
+
     test('persist stores the last activity as it is now', () {
       final store = StateStore(null);
       final m = manager(store)..start();
