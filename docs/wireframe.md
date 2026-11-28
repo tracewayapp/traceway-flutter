@@ -12,8 +12,12 @@ A wireframe records what the app paints, not its pixels. A frame the app drew, a
 - the read runs from a timer, after the frame, never inside one, and always reads the screen as it is then;
 - a tick that comes while the previous capture is still being processed is dropped, never queued;
 - the reads may use at most 100 ms of the UI isolate in any rolling second; ticks are dropped while that is spent;
-- a read over 8 ms, or a capture longer than the interval, doubles the interval, down to one capture a second, and
-  three fast captures in a row halve it again.
+- the bank and the processing drive the backoff: a dropped tick, or a capture longer than the interval, doubles the
+  interval, down to one capture a second. A read over 8 ms is one step down from the full rate, no more (and none
+  once the last three reads fit the bank at the full rate); three captures in a row whose reads fit the bank at the
+  faster rate halve the interval again;
+- settle captures: when a scroll comes to rest or typing pauses (300 ms after the last change to the focused text
+  field), one capture as soon as 200 ms since the last one and the bank allow, whatever the backoff.
 
 The read is one walk of the tree into immutable `VNode`s on the UI isolate. The diff against the previous frame, the
 serialisation, the picture limit and the size of a clip of more than 8 frames run on a background isolate; pictures

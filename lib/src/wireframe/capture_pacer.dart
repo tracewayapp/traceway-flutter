@@ -9,17 +9,24 @@ typedef PacerSchedule = void Function() Function(
 ///
 /// - at most [maxFps] captures a second: [baseIntervalMs] (200 ms or more)
 ///   between the starts of two captures;
-/// - only when the screen is dirty: frames, touches, a scroll that ends and
-///   pictures that become ready only call [markDirty], and a capture always
-///   reads the screen as it is then;
+/// - only when the screen is dirty: frames, touches and pictures that
+///   become ready only call [markDirty], and a capture always reads the
+///   screen as it is then;
 /// - never queued: a tick that comes while the previous capture is still
 ///   being processed elsewhere ([processingStarted]) is dropped;
 /// - a time bank: the reads may take at most [bankUs] of this isolate in any
 ///   rolling second, and ticks are dropped while it is spent;
-/// - falling behind (a read over [slowReadUs], or a capture taking longer
-///   than the interval) doubles the interval, down to one capture a second
-///   ([floorIntervalMs]); [recoverAfter] fast captures in a row halve it
-///   again, back to [baseIntervalMs].
+/// - what drives the backoff is the bank and the processing: a dropped tick,
+///   or a capture taking longer than the interval, doubles the interval,
+///   down to one capture a second ([floorIntervalMs]). A read over
+///   [slowReadUs] is one step down from the full rate, no more, and not
+///   even that once the last [recoverAfter] reads fit the bank at the full
+///   rate; the rate comes back, a step after [recoverAfter] captures in a
+///   row, once reads that long fit the bank at the faster rate;
+/// - settle captures: when a scroll comes to rest ([markSettled]) or typing
+///   pauses ([markTyped], [typingSettleMs] after the last keystroke), one
+///   capture as soon as [baseIntervalMs] since the last and the bank allow,
+///   whatever the backoff, so the replay shows where things came to rest.
 ///
 /// It measures every capture ([stats]): the time since the previous start,
 /// the read on this isolate, and the whole capture.
@@ -39,8 +46,8 @@ class CapturePacer {
   static const int bankWindowMs = 1000;
   static const int bankUs = 100000;
   static const int slowReadUs = 8000;
-  static const int fastReadUs = 4000;
   static const int recoverAfter = 3;
+  static const int typingSettleMs = 300;
 
   /// 1 to [maxFps]; 0 or less is the default, [maxFps].
   static int clampFps(int fps) =>
@@ -66,6 +73,14 @@ class CapturePacer {
   int _processedReadUs = 0;
   int _fast = 0;
 
+  /// Captures in a row whose read would fit the bank at the full rate.
+  int _fitAtFullRate = 0;
+
+  /// A settle capture is due: the next tick keeps only the asked-for rate.
+  bool _settle = false;
+  int? _lastTypedMs;
+  void Function()? _typingCancel;
+
   /// The reads of the last [bankWindowMs]: (start, microseconds).
   final List<(int, int)> _bank = [];
 
@@ -89,6 +104,8 @@ class CapturePacer {
     _running = false;
     _cancel?.call();
     _cancel = null;
+    _typingCancel?.call();
+    _typingCancel = null;
   }
 
   /// The screen may have changed: it is read at the next tick.
@@ -98,13 +115,33 @@ class CapturePacer {
     if (!_reading) _arm();
   }
 
-  /// The screen must be read again as soon as the rate allows (a stricter
-  /// privacy setting dropped the frames held): a tick already due later is
-  /// timed again.
-  void markDirtySoon() {
+  /// The screen came to rest (a scroll ended, typing paused) or must be
+  /// read again soon (a stricter privacy setting dropped the frames held):
+  /// one capture as soon as [baseIntervalMs] since the last one and the
+  /// bank allow, whatever the backoff. A tick already due later is timed
+  /// again.
+  void markSettled() {
+    _settle = true;
     _cancel?.call();
     _cancel = null;
     markDirty();
+  }
+
+  /// A keystroke changed a text field: the screen is dirty, and once typing
+  /// pauses for [typingSettleMs] the text is captured ([markSettled]),
+  /// unless a capture after the last keystroke already has it.
+  void markTyped() {
+    _lastTypedMs = _nowMs();
+    markDirty();
+    _typingCancel?.call();
+    _typingCancel = _schedule(typingSettleMs, () {
+      _typingCancel = null;
+      final typed = _lastTypedMs, last = _lastStartMs;
+      if (!_running || typed == null || (last != null && last >= typed)) {
+        return;
+      }
+      markSettled();
+    });
   }
 
   /// Work for the capture just read goes on elsewhere: the next tick is
@@ -124,7 +161,8 @@ class CapturePacer {
     if (_cancel != null || !_running || !_dirty) return;
     final now = _nowMs();
     final last = _lastStartMs;
-    var delay = last == null ? 0 : last + _intervalMs - now;
+    final interval = _settle ? baseIntervalMs : _intervalMs;
+    var delay = last == null ? 0 : last + interval - now;
     if (atLeastMs != null && delay < atLeastMs) delay = atLeastMs;
     _cancel = _schedule(delay < 0 ? 0 : delay, _tick);
   }
@@ -134,18 +172,22 @@ class CapturePacer {
     if (!_running || !_dirty) return;
     final now = _nowMs();
     if (_busy) {
-      // Never queued: this tick is lost, the next one reads the screen.
+      // Never queued: this tick is lost, the next one reads the screen,
+      // and the captures slow down.
       stats.dropped++;
-      _arm(atLeastMs: _intervalMs);
+      _backOff();
+      _arm(atLeastMs: _settle ? baseIntervalMs : _intervalMs);
       return;
     }
     final refill = _bankRefillMs(now);
     if (refill > 0) {
       stats.dropped++;
+      _backOff();
       _arm(atLeastMs: refill);
       return;
     }
     _dirty = false;
+    _settle = false;
     final last = _lastStartMs;
     if (last != null) stats._since(now - last);
     _lastStartMs = now;
@@ -184,16 +226,34 @@ class CapturePacer {
     return bankWindowMs;
   }
 
+  int get _ceilingMs => max(floorIntervalMs, baseIntervalMs);
+
+  void _backOff() {
+    _fast = 0;
+    _intervalMs = min(_intervalMs * 2, _ceilingMs);
+  }
+
   void _finished(int readUs, int totalUs) {
     stats._capture(readUs, totalUs);
-    final slow = readUs > slowReadUs || totalUs > _intervalMs * 1000;
-    if (slow) {
+    final faster = max(baseIntervalMs, _intervalMs ~/ 2);
+    _fitAtFullRate =
+        readUs * 1000 ~/ baseIntervalMs <= bankUs ? _fitAtFullRate + 1 : 0;
+    if (totalUs > _intervalMs * 1000) {
+      // Still being processed when the next tick was due.
+      _backOff();
+    } else if (readUs > slowReadUs &&
+        _intervalMs < 2 * baseIntervalMs &&
+        _fitAtFullRate <= recoverAfter) {
+      // A long read: one step down from the full rate, no further. Reads
+      // this long that keep fitting the bank are this device's normal.
       _fast = 0;
-      _intervalMs = min(_intervalMs * 2, max(floorIntervalMs, baseIntervalMs));
-    } else if (readUs <= fastReadUs && totalUs * 2 <= _intervalMs * 1000) {
-      if (++_fast >= recoverAfter && _intervalMs > baseIntervalMs) {
+      _intervalMs = min(2 * baseIntervalMs, _ceilingMs);
+    } else if (_intervalMs > baseIntervalMs &&
+        readUs * 1000 ~/ faster <= bankUs) {
+      // Reads this long fit the bank at the faster rate.
+      if (++_fast >= recoverAfter) {
         _fast = 0;
-        _intervalMs = max(baseIntervalMs, _intervalMs ~/ 2);
+        _intervalMs = faster;
       }
     } else {
       _fast = 0;

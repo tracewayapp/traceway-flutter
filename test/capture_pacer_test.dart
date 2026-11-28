@@ -128,43 +128,73 @@ void main() {
       clock.advanceTo(50);
       pacer.markDirty();
       clock.advanceTo(700);
-      // The ticks at 200, 400 and 600 found the first capture still busy.
+      // The ticks at 200 and 600 found the first capture still busy; each
+      // lengthened the interval.
       expect(starts, [0]);
-      expect(pacer.stats.dropped, 3);
+      expect(pacer.stats.dropped, 2);
+      expect(pacer.intervalMs, 800);
       pacer.processingFinished();
       clock.advanceTo(2000);
       // One capture of the screen as it is then, not one per lost tick.
-      expect(starts, [0, 800]);
-      // That capture took 700 ms in all, more than the interval.
-      expect(pacer.intervalMs, 400);
+      expect(starts, [0, 1400]);
     });
 
     test(
-        'slow captures lower the rate down to one a second, fast ones bring '
-        'it back', () {
+        'a read over 8 ms steps the rate down once; reads that fit the bank '
+        'bring it back to 5 a second and keep it there', () {
       final clock = _Clock();
       final starts = <int>[];
-      var readUs = 20000;
+      late CapturePacer pacer;
+      // 9 ms a read, as on an emulator: 45 ms a second at 5 a second.
+      pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        pacer.markDirty();
+        return starts.length == 25 ? 30000 : 9000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(8000);
+      final gaps = _gaps(starts);
+      expect(gaps.take(4), [400, 400, 400, 200]);
+      // A spike of 30 ms (150 ms a second at the full rate) steps it down
+      // once more, and the rate comes back.
+      final spike = 24;
+      expect(gaps.sublist(spike, spike + 4), [400, 400, 400, 200]);
+      expect(gaps.where((g) => g == 200).length, greaterThan(gaps.length * 0.7));
+      expect(gaps.every((g) => g == 200 || g == 400), isTrue);
+      expect(pacer.stats.medianRate, 5.0);
+      expect(pacer.stats.dropped, 0);
+    });
+
+    test(
+        'the time bank and the dropped ticks hold a slow device down, as far '
+        'as it needs, and fast reads bring it back', () {
+      final clock = _Clock();
+      final starts = <int>[];
+      final reads = <int, int>{};
+      var readUs = 60000;
       late CapturePacer pacer;
       pacer = _pacer(clock, () {
         starts.add(clock.now);
+        reads[clock.now] = readUs;
         pacer.markDirty();
         return readUs;
       });
       pacer.markDirty();
-      clock.advanceTo(5000);
-      // 20 ms on the UI isolate is more than half a 60 Hz frame.
-      expect(_gaps(starts).take(4), [400, 800, 1000, 1000]);
-      expect(pacer.intervalMs, 1000);
-
-      readUs = 1000;
-      final slowCount = starts.length;
-      clock.advanceTo(15000);
-      final recovering = _gaps(starts.sublist(slowCount - 1));
-      for (var i = 1; i < recovering.length; i++) {
-        expect(recovering[i], lessThanOrEqualTo(recovering[i - 1]));
+      clock.advanceTo(10000);
+      // 60 ms a read: 2.5 a second would be 150 ms a second; 1.25 is 75.
+      expect(_gaps(starts).skip(3), everyElement(800));
+      for (final start in starts) {
+        final spent = reads.entries
+            .where((e) => e.key > start - 1000 && e.key <= start)
+            .fold<int>(0, (sum, e) => sum + e.value);
+        // The bank, plus the read that found it not yet spent.
+        expect(spent, lessThanOrEqualTo(100000 + readUs));
       }
-      expect(recovering.last, 200);
+      readUs = 1000;
+      final slow = starts.length;
+      clock.advanceTo(20000);
+      final recovering = _gaps(starts.sublist(slow - 1));
+      expect(recovering.take(9), [800, 800, 800, 400, 400, 400, 200, 200, 200]);
       expect(pacer.intervalMs, 200);
     });
 
@@ -186,7 +216,7 @@ void main() {
       expect(pacer.stats.dropped, 2);
     });
 
-    test('a capture asked for soon still waits for the interval', () {
+    test('a settle capture still waits for the interval', () {
       final clock = _Clock();
       final starts = <int>[];
       final pacer = _pacer(clock, () {
@@ -195,10 +225,74 @@ void main() {
       });
       pacer.markDirty();
       clock.advanceTo(50);
-      pacer.markDirtySoon();
+      pacer.markSettled();
       clock.advanceTo(199);
       expect(starts, [0]);
       clock.advanceTo(200);
+      expect(starts, [0, 200]);
+    });
+
+    test(
+        'a pause in typing is captured once, 300 ms after the last keystroke, '
+        'whatever the backoff', () {
+      final clock = _Clock();
+      final starts = <int>[];
+      var busy = true;
+      late CapturePacer pacer;
+      pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        if (busy) pacer.processingStarted();
+        return 1000;
+      });
+      // Captures that stay busy push the interval to one a second.
+      pacer.markDirty();
+      clock.advanceTo(50);
+      pacer.markDirty();
+      clock.advanceTo(1500);
+      busy = false;
+      pacer.processingFinished();
+      clock.advanceTo(2500);
+      expect(starts, [0, 2400]);
+      expect(pacer.intervalMs, 1000);
+      for (final at in [2500, 2600, 2700]) {
+        clock.advanceTo(at);
+        pacer.markTyped();
+      }
+      clock.advanceTo(6000);
+      // At 3000, not at 3400 when the interval would have allowed it.
+      expect(starts, [0, 2400, 3000]);
+    });
+
+    test('the typing settle waits for the time bank', () {
+      final clock = _Clock();
+      final starts = <int>[];
+      final pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        return 120000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(0);
+      for (final at in [100, 200, 300]) {
+        clock.advanceTo(at);
+        pacer.markTyped();
+      }
+      clock.advanceTo(3000);
+      // The settle at 600 finds the 120 ms read at 0 still in the second.
+      expect(starts, [0, 1000]);
+    });
+
+    test('a capture after the last keystroke makes the settle unnecessary',
+        () {
+      final clock = _Clock();
+      final starts = <int>[];
+      final pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        return 1000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(100);
+      pacer.markTyped();
+      clock.advanceTo(3000);
       expect(starts, [0, 200]);
     });
 
@@ -319,6 +413,46 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
       expect(recorder.captureAttributes['traceway.replay.captures'], settled);
       expect(recorder.isSettled, isTrue);
+      recorder.stop();
+    });
+
+    testWidgets('a text change in the focused field counts as a keystroke',
+        (tester) async {
+      final key = GlobalKey();
+      final controller = TextEditingController();
+      final focus = FocusNode();
+      addTearDown(controller.dispose);
+      addTearDown(focus.dispose);
+      await tester.pumpWidget(RepaintBoundary(
+        key: key,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: EditableText(
+              controller: controller,
+              focusNode: focus,
+              style: const TextStyle(fontSize: 14),
+              cursorColor: const Color(0xFF000000),
+              backgroundCursorColor: const Color(0xFF888888),
+            ),
+          ),
+        ),
+      ));
+      final recorder = WireframeRecorder(
+          rootKey: key, maxFrames: 20, now: () => tester.binding.clock.now())
+        ..start();
+      focus.requestFocus();
+      await tester.pump();
+      expect(recorder.keystrokes, 0);
+      // What the keyboard does to the field.
+      controller.text = 'a';
+      await tester.pump();
+      controller.text = 'ab';
+      await tester.pump();
+      expect(recorder.keystrokes, 2);
+      focus.unfocus();
+      await tester.pump();
       recorder.stop();
     });
 

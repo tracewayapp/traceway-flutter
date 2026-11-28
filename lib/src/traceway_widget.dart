@@ -545,7 +545,7 @@ class _TracewayState extends State<Traceway> {
   /// A scroll that settles is captured, whatever the rate was during it,
   /// so the replay ends where the list did.
   bool _onScrollEnd(ScrollEndNotification notification) {
-    guarded('scroll end', () => _wireframeRecorder?.markDirty());
+    guarded('scroll end', () => _wireframeRecorder?.markSettled());
     return false;
   }
 

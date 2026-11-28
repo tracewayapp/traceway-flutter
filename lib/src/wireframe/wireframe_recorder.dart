@@ -158,7 +158,43 @@ class WireframeRecorder
   }
 
   void _captureSoon() {
-    if (_running && !_paused) _pacer.markDirtySoon();
+    if (_running && !_paused) _pacer.markSettled();
+  }
+
+  /// The screen came to rest (a scroll ended): captured once as soon as
+  /// the rate and the time bank allow, whatever the backoff.
+  void markSettled() => _captureSoon();
+
+  /// The text field being typed into, and its text after the last frame:
+  /// a change between two frames is a keystroke.
+  EditableTextState? _typingField;
+  String? _typedText;
+  int _keystrokes = 0;
+
+  /// Text changes seen in the focused field, for tests.
+  @visibleForTesting
+  int get keystrokes => _keystrokes;
+
+  void _checkTyping() {
+    final context = FocusManager.instance.primaryFocus?.context;
+    EditableTextState? field;
+    if (context != null && context.mounted) {
+      field = context is StatefulElement && context.state is EditableTextState
+          ? context.state as EditableTextState
+          : context.findAncestorStateOfType<EditableTextState>();
+    }
+    if (field == null || !field.mounted) {
+      _typingField = null;
+      _typedText = null;
+      return;
+    }
+    final text = field.textEditingValue.text;
+    if (identical(field, _typingField) && text != _typedText) {
+      _keystrokes++;
+      if (_running && !_paused) _pacer.markTyped();
+    }
+    _typingField = field;
+    _typedText = text;
   }
 
   @override
@@ -247,6 +283,7 @@ class WireframeRecorder
       _armed = false;
       if (!_running) return;
       guarded('wireframe schedule', markDirty);
+      guarded('wireframe typing', _checkTyping);
       _arm();
     });
   }
