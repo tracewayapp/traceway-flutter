@@ -44,6 +44,11 @@ jobs:
       - name: Test
         run: flutter test
 
+      # What `dart pub publish` would upload stays the library, its docs
+      # and the example: no tests, tooling or benchmark video.
+      - name: Pub archive size
+        run: bash tool/check_pub_archive.sh 700
+
       - name: Test the video add-on
         working-directory: packages/traceway_video
         run: flutter test

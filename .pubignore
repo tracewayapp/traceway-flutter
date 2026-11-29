@@ -9,6 +9,15 @@
 /packages/
 /docs/
 fieldtest/
+# Not the library either: the SDK's own tests and release tooling, and the
+# example's benchmarks with the 3.4 MB video they play. The example still
+# builds without them (its pubspec lists the video's directory, which the
+# package ships with a note in it).
+/test/
+/tool/
+/publish.sh
+/example/integration_test/
+/example/assets/videos/*.mp4
 
 # Miscellaneous
 *.class

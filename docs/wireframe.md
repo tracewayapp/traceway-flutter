@@ -10,8 +10,14 @@ A wireframe records what the app paints, not its pixels. A frame the app drew, a
 
 - at least 200 ms between the starts of two captures (1000 / `fps`), and only while the screen is dirty;
 - the read runs from a timer, after the frame, never inside one, and always reads the screen as it is then;
-- a tick that comes while the previous capture is still being processed is dropped, never queued;
-- the reads may use at most 100 ms of the UI isolate in any rolling second; ticks are dropped while that is spent;
+- captures never queue: a capture is one read on the UI isolate, so two cannot overlap, and the ticks a long read
+  covered are not made up for (the pacer can also be told that a capture is still being processed elsewhere and drops
+  the ticks until it is done; the Flutter recorder processes nothing per capture off the isolate, so it never is);
+- a read starts only while the reads of the last second took under 100 ms of the UI isolate, and an overdraw is
+  carried: over any stretch of a second or more that ends at a read's start, the reads before it took at most a
+  tenth. After one read of 300 ms the next waits 3 s; ticks are dropped while the bank is spent;
+- one read is bounded: it stops at 3000 nodes in the frame, or 30,000 render objects looked at (those off screen
+  too), and the frame is made of what it has; what paints last, on top, is what is missing;
 - the bank and the processing drive the backoff: a dropped tick, or a capture longer than the interval, doubles the
   interval, down to one capture a second. One heavy capture (the first of a new route) is one step, however many
   ticks its cost holds back; the doubling compounds only while further ticks in a row find the previous capture
