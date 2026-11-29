@@ -529,8 +529,16 @@ class ControlSpanProcessor implements SpanProcessor {
     guarded('span stamp', () => _router()?.stampSpan(span));
   }
 
+  /// The OpenTelemetry SDK tells its processors of every `end()` call, a
+  /// second one too (`end()` in a `catch` and in a `finally`, or in the
+  /// callback of `startActiveSpan`, which ends its span itself): a span is
+  /// routed once.
+  static final Expando<bool> _ended = Expando('traceway span ended');
+
   @override
   Future<void> onEnd(Span span) async {
+    if (_ended[span] == true) return;
+    _ended[span] = true;
     guarded('span routing', () => _router()?.routeSpan(span));
   }
 

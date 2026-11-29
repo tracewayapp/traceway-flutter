@@ -1057,8 +1057,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   void _captureException(
     Object error,
     StackTrace? stackTrace,
-    Map<String, String>? attributes,
-  ) {
+    Map<String, String>? attributes, {
+    bool unhandled = false,
+  }) {
     _hintNoScreen();
     final attrs = <String, Object>{..._screenContext(), ...?attributes};
     final message = safeToString(error);
@@ -1070,6 +1071,11 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       attributes: Map.unmodifiable(attrs),
     ))) {
       return;
+    }
+    // An error the app does not want reported (`ignoreErrors`: a dropped
+    // connection, or one `beforeCapture` drops) is not a crash either.
+    if (unhandled && _options.captureMetrics) {
+      guarded('crash count', _metrics.crash);
     }
     final raw = stackTrace == null ? null : safeToString(stackTrace);
     final obfuscated = raw != null && isNonSymbolicTrace(raw);
@@ -1097,16 +1103,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
 
   /// An error nothing in the app caught: reported like [captureException]
   /// and counted as an unhandled error (`app.crash`).
-  void captureUnhandledException(Object error, [StackTrace? stackTrace]) {
-    // An ignored error (a dropped connection) is not a crash either.
-    guarded('crash count', () {
-      if (_options.captureMetrics &&
-          !_ignored('${error.runtimeType}: ${safeToString(error)}')) {
-        _metrics.crash();
-      }
-    });
-    captureException(error, stackTrace);
-  }
+  void captureUnhandledException(Object error, [StackTrace? stackTrace]) =>
+      guarded('captureException',
+          () => _captureException(error, stackTrace, null, unhandled: true));
 
   void captureMessage(String message, [Map<String, String>? attributes]) =>
       guarded('captureMessage', () => _captureMessage(message, attributes));
