@@ -12,8 +12,8 @@ abstract interface class CaptureStatsSource {
 /// uploaded.
 abstract interface class ChangeSource {
   /// Whether anything was captured at or after [since] and before [until]:
-  /// a screen that differs from the one before it, or a touch. The screen
-  /// carried over from before [since] is not.
+  /// a screen that differs from the one before it, the app leaving, or a
+  /// touch. The screen carried over from before [since] is not.
   bool hasChanges({required DateTime since, required DateTime until});
 }
 

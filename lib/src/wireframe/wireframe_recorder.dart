@@ -451,18 +451,21 @@ class WireframeRecorder
       final at = _frameAtIn(_frames, since);
       if (at >= 0 && _frames[at].screen != null) return true;
     }
+    // The app leaving in the window is something to show too; the away
+    // frame carried over from before it is not.
     return _frames.any((f) =>
-        f.screen != null &&
+        (f.screen != null || since != null) &&
         (since == null || !f.timestamp.isBefore(since)) &&
         (until == null || f.timestamp.isBefore(until)));
   }
 
+  /// A frame in the window is a change of the screen or, without a screen,
+  /// the app leaving: a replay has to show that it left, also when the
+  /// screen it left was at rest.
   @override
   bool hasChanges({required DateTime since, required DateTime until}) =>
       _frames.any((f) =>
-          f.screen != null &&
-          !f.timestamp.isBefore(since) &&
-          f.timestamp.isBefore(until)) ||
+          !f.timestamp.isBefore(since) && f.timestamp.isBefore(until)) ||
       _pointers.any((p) =>
           !p.timestamp.isBefore(since) && p.timestamp.isBefore(until));
 
@@ -479,11 +482,15 @@ class WireframeRecorder
     if (index >= 0 && frames[index].screen != null) {
       start = since!;
     } else {
+      // The app was away when the window starts, or nothing was recorded
+      // yet: the clip starts with the first thing recorded in the window,
+      // a screen or the app leaving (the away frame stamped where the
+      // window starts, right after a segment was cut).
       index = -1;
       for (var i = 0; i < frames.length; i++) {
         final f = frames[i];
-        if (f.screen == null) continue;
         if (since != null && f.timestamp.isBefore(since)) continue;
+        if (f.screen == null && since == null) continue;
         if (!f.timestamp.isBefore(end)) break;
         index = i;
         break;

@@ -15,6 +15,7 @@
   - A saved breadcrumb buffer over 64 KiB is read and decoded on a background isolate at the next start.
   - The package published to pub.dev no longer carries the SDK's tests, its tooling and the example's benchmark video: 547 KB, from 4 MB.
   - A wireframe no longer records what the app hides in place: a `Visibility` that keeps its child's size (`Visibility.maintain(visible: false)`, `maintainSize: true`), a `SliverVisibility` that does, and a `SliverOpacity` at 0 were recorded as if shown, their text in clear. Flutter's own widgets hide things this way: the placeholder of a filled `CupertinoTextField` was drawn over the typed text, and the labels of a `BottomNavigationBar` that shows none were drawn.
+  - A streamed wireframe replay shows the app going to the background: the away screen is stamped in the millisecond the segment on the way out is cut, and a screen at rest uploads nothing, so it was never uploaded and the replay held the last screen for the whole time away. The app leaving now counts as something new, the segment cut when the app is paused ends after the away screen, and a clip may start with it.
   - The release workflows and `publish.sh` resolve the same packages as the tests on a pull request, through `tool/pub_get_all.sh`: the analysis at the root reads the field-test apps too, and without their dependencies a release stopped at Analyze.
 - Each wireframe segment keeps up to 128 KiB of serialized inline raster image URLs. Larger segments retain the layout, masking and interactions with image placeholders.
 
