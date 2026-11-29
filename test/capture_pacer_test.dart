@@ -549,14 +549,16 @@ void main() {
       }
       recorder.pacer.processingFinished();
       expect(recorder.captureIntervalMs, 1000);
-      expect(captures(), 1);
+      // No read since the first: its processing finished counts it again.
+      final before = captures();
       final frames = recorder.bufferedFrameCount;
+      expect(frames, 1);
       navigator.currentState!.push(MaterialPageRoute<void>(
           builder: (_) => const Text('product')));
       // The route's first frame, and the capture after it.
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 1));
-      expect(captures(), 2);
+      expect(captures(), before + 1);
       expect(recorder.bufferedFrameCount, frames + 1);
       await tester.pumpAndSettle();
       recorder.stop();
