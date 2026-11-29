@@ -7,6 +7,16 @@ abstract interface class CaptureStatsSource {
   void resetCaptureStats();
 }
 
+/// A source that records only what changes, and so can tell when nothing
+/// did: a streamed segment of a screen that stayed as it was is not
+/// uploaded.
+abstract interface class ChangeSource {
+  /// Whether anything was captured at or after [since] and before [until]:
+  /// a screen that differs from the one before it, or a touch. The screen
+  /// carried over from before [since] is not.
+  bool hasChanges({required DateTime since, required DateTime until});
+}
+
 /// What the replay controller needs from a screen recorder: the video
 /// recorder (`ScreenRecorder`) or the wireframe recorder
 /// (`WireframeRecorder`). Lets tests stand in for both.

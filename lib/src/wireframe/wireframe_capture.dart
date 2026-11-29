@@ -133,6 +133,18 @@ class WireframeCapture {
   /// its subtree were left out of that frame.
   Object? lastError;
 
+  /// The nodes one frame holds at most, and the render objects one read
+  /// looks at at most, those left out because nothing of them is on screen
+  /// too: one read of the screen is bounded however much is on it. Past
+  /// either the walk stops and the frame is made of what it has
+  /// ([truncated]); what paints last (on top) is what is missing.
+  static const int maxNodes = 3000;
+  static const int maxVisited = 10 * maxNodes;
+
+  /// Whether the last frame was cut short at [maxNodes] or [maxVisited].
+  bool truncated = false;
+  int _visited = 0;
+
   /// How long a glyph's style stays on the page after its icon left the
   /// screen, so an icon that comes back does not add it again.
   static const glyphLinger = Duration(seconds: 10);
@@ -165,6 +177,8 @@ class WireframeCapture {
     _timestamp = timestamp;
     _deferred = [];
     _current = {};
+    truncated = false;
+    _visited = 0;
     _shownGlyphs.clear();
     _screenRect = Offset.zero & root.size;
     _urls = imagePolicy != TracewayImagePolicy.off;
@@ -321,6 +335,16 @@ class WireframeCapture {
   // ---- walk -----------------------------------------------------------------
 
   void _visit(Element element, _Scope scope) {
+    if (truncated) return;
+    if (element is RenderObjectElement &&
+        (_current.length >= maxNodes || ++_visited > maxVisited)) {
+      truncated = true;
+      debugOnce(
+          'wireframe node cap',
+          () => 'Traceway: a wireframe frame was cut short: the screen has '
+              'more than $maxNodes nodes (or $maxVisited render objects)');
+      return;
+    }
     final widget = element.widget;
     var s = scope;
     final mask = maskModeOf(widget);
@@ -993,7 +1017,8 @@ class WireframeCapture {
     final images = this.images;
     if (images == null) return null;
     // An animated image (a GIF) is a new image every frame: its frames are
-    // not recorded, it falls back to its URL or the placeholder.
+    // not recorded, it falls back to its URL or the placeholder, at
+    // whatever rate the captures come.
     final history = _imageHistory[ro] ??= _ImageHistory();
     if (history.animated(image, _timestamp)) return null;
     final placement = ImagePlacement.of(ro);
@@ -1671,21 +1696,48 @@ class WireframeCapture {
 /// The images one `RenderImage` showed lately, to tell an animated one.
 class _ImageHistory {
   ui.Image? _last;
-  final List<DateTime> _changes = [];
+  DateTime? _changedAt;
+  bool _sameSince = false;
+  int _streak = 0;
   bool _animated = false;
 
-  /// Whether the render object animates: it showed 3 new images within a
-  /// second. Then it stays so.
+  /// New images in a row that make an animation.
+  static const int frames = 4;
+
+  /// A new image this soon after the last new one is its next frame.
+  static const Duration gap = Duration(seconds: 2);
+
+  /// The same, when no capture in between showed the last one again: the
+  /// captures may be this far apart (one a second, and later while a long
+  /// read is paid back), and an animation shows a new frame in each.
+  static const Duration gapInARow = Duration(seconds: 4);
+
+  /// Whether the render object animates: it showed [frames] new images in
+  /// a row, each within [gap] of the one before, or within [gapInARow] in
+  /// the capture right after it. That tells an animation at every capture
+  /// rate, and a slow one between captures of the same frame; a picture
+  /// that is replaced now and then is not one. It stays so until the image
+  /// has been the same for [gap] (the animation ended, or it was photos
+  /// leafed through quickly): the one it rests on is recorded.
   bool animated(ui.Image image, DateTime now) {
-    if (_animated) return true;
     final last = _last;
-    if (last == null || (!identical(last, image) && !last.isCloneOf(image))) {
-      _last = image;
-      _changes
-        ..add(now)
-        ..removeWhere((at) => now.difference(at) > const Duration(seconds: 1));
-      if (_changes.length > 3) _animated = true;
+    final changedAt = _changedAt;
+    if (last != null && (identical(last, image) || last.isCloneOf(image))) {
+      _sameSince = true;
+      if (_animated && changedAt != null && now.difference(changedAt) >= gap) {
+        _animated = false;
+        _streak = 0;
+      }
+      return _animated;
     }
+    final next = last != null &&
+        changedAt != null &&
+        now.difference(changedAt) <= (_sameSince ? gap : gapInARow);
+    _streak = next ? _streak + 1 : 1;
+    _last = image;
+    _changedAt = now;
+    _sameSince = false;
+    if (_animated || _streak >= frames) _animated = true;
     return _animated;
   }
 }

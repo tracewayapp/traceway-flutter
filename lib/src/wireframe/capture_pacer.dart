@@ -14,8 +14,11 @@ typedef PacerSchedule = void Function() Function(
 ///   screen as it is then;
 /// - never queued: a tick that comes while the previous capture is still
 ///   being processed elsewhere ([processingStarted]) is dropped;
-/// - a time bank: the reads may take at most [bankUs] of this isolate in any
-///   rolling second, and ticks are dropped while it is spent;
+/// - a time bank: a read starts only while the reads of the last second
+///   took under [bankUs] of this isolate, and an overdraw is carried: after
+///   a read that took the bank past that (one read of 300 ms, say), the
+///   next waits until the reads are a tenth of the time again (3 s after
+///   it started). Ticks are dropped while the bank is spent;
 /// - what drives the backoff is the bank and the processing: a dropped tick,
 ///   or a capture taking longer than the interval, doubles the interval,
 ///   down to one capture a second ([floorIntervalMs]). One heavy capture
@@ -96,6 +99,12 @@ class CapturePacer {
 
   /// The reads of the last [bankWindowMs]: (start, microseconds).
   final List<(int, int)> _bank = [];
+
+  /// What the reads older than that overdrew, as it was at [_carryAtMs]:
+  /// the most any stretch that starts at one of them holds over its tenth.
+  /// Every later read adds to it. Null before any read left the window.
+  int? _carryUs;
+  int _carryAtMs = 0;
 
   final CaptureStats stats = CaptureStats();
 
@@ -222,6 +231,8 @@ class CapturePacer {
       _reading = false;
     }
     _bank.add((now, readUs));
+    final carry = _carryUs;
+    if (carry != null) _carryUs = carry + readUs;
     if (_busy) {
       _processedReadUs = readUs;
       if (_dirty) _arm();
@@ -230,22 +241,59 @@ class CapturePacer {
     }
   }
 
-  /// How long until the reads of the last second leave room for one more,
-  /// or 0 when they do now.
+  /// How long until the bank has room for one more read, or 0 when it has
+  /// now. It has when the reads that started in the last second took under
+  /// [bankUs], and no stretch longer than a second that ends now holds
+  /// more than a tenth of itself in reads: an overdraw is carried
+  /// ([_carryUs]) until time has paid it back.
   int _bankRefillMs(int now) {
-    _bank.removeWhere((entry) => entry.$1 <= now - bankWindowMs);
-    var spent = 0;
-    for (final (_, us) in _bank) {
-      spent += us;
+    // The reads that left the last second: each stretch that starts at one
+    // of them owes what it holds over its tenth.
+    while (_bank.isNotEmpty && _bank.first.$1 <= now - bankWindowMs) {
+      var held = 0;
+      for (final (_, us) in _bank) {
+        held += us;
+      }
+      final owed = held - _allowanceUs(now - _bank.first.$1);
+      final carried = _carried(now);
+      if (carried == null || owed > carried) {
+        _carryUs = owed;
+        _carryAtMs = now;
+      }
+      _bank.removeAt(0);
     }
-    if (spent < bankUs) return 0;
-    // The oldest read leaves the window first.
-    var left = spent;
-    for (final (at, us) in _bank) {
-      left -= us;
-      if (left < bankUs) return max(1, at + bankWindowMs - now);
+    var waitMs = 0;
+    final carried = _carried(now);
+    if (carried != null && carried > 0) {
+      waitMs = _paidBackMs(carried);
     }
-    return bankWindowMs;
+    // The reads of the last second, the newest first: a stretch that
+    // starts at one of them and holds the bank or more waits until it is
+    // long enough for that to be its tenth, a second at least.
+    var held = 0;
+    for (var i = _bank.length - 1; i >= 0; i--) {
+      final (at, us) = _bank[i];
+      held += us;
+      if (held < bankUs) continue;
+      final int paidBack = max(bankWindowMs, _paidBackMs(held));
+      final until = at + paidBack;
+      if (until - now > waitMs) waitMs = until - now;
+    }
+    return waitMs;
+  }
+
+  /// How long a stretch must be for [us] of reads to be a tenth of it.
+  static int _paidBackMs(int us) => (us * bankWindowMs + bankUs - 1) ~/ bankUs;
+
+  /// A tenth of [ms], in microseconds: what the reads of a stretch that
+  /// long may take.
+  static int _allowanceUs(int ms) => ms * bankUs ~/ bankWindowMs;
+
+  /// The overdraw carried from the reads older than a second, as it is at
+  /// [now]: time pays it back at the bank's rate. Zero or less is none.
+  int? _carried(int now) {
+    final carry = _carryUs;
+    return carry == null ? null : carry - _allowanceUs(now - _carryAtMs);
   }
 
   int get _ceilingMs => max(floorIntervalMs, baseIntervalMs);

@@ -694,14 +694,15 @@ void main() {
           _box(Image(image: _Picture(pictures[i], 'p$i')), width: 20, height: 20),
         ]));
         await _captureSettled(tester, capture, images, now);
-        now = now.add(const Duration(seconds: 1));
+        // Replaced every 3 s: slower than an animation's frames.
+        now = now.add(const Duration(seconds: 3));
         return _capture(capture, now);
       }
 
       var screen = await show(0);
       expect(_pictureNodes(screen).single.attributes['class'], 'im p0');
       screen = await show(1);
-      // p0 left the screen a second ago: its style is still there.
+      // p0 left the screen 3 seconds ago: its style is still there.
       expect(_styleRules(screen), hasLength(2));
       screen = await show(2);
       expect(_pictureNodes(screen).single.attributes['class'], 'im p2');
@@ -752,6 +753,119 @@ void main() {
       }
       expect(images.all.length, lessThanOrEqualTo(4));
       expect(images.all.length, greaterThanOrEqualTo(3));
+    });
+
+    // The capture rate is 1 to 5 a second, and backs off to one a second:
+    // an animated image must be told at each of them.
+    for (final gapMs in [1000, 400, 340, 200]) {
+      testWidgets(
+          'an animated image is told when a capture comes every $gapMs ms',
+          (tester) async {
+        final frames = [
+          for (var i = 0; i < 12; i++)
+            (await tester.runAsync(
+                () => imageOf(gradient(16, 16 + i), 16, 16 + i)))!,
+        ];
+        // No cap on the pictures in the making here: every new picture the
+        // capture asks for is counted.
+        final images = WireframeImages(
+            maxPending: 100, encoder: (rgba, w, h) async => null);
+        final capture = WireframeCapture()..images = images;
+        var now = DateTime.utc(2026);
+        for (final frame in frames) {
+          await tester.pumpWidget(_screen([
+            _box(RawImage(image: frame.clone()), width: 16, height: 16),
+          ]));
+          _capture(capture, now);
+          now = now.add(Duration(milliseconds: gapMs));
+        }
+        // Told after its first frames: the other 8 are not recorded.
+        expect(images.all.length, lessThanOrEqualTo(4));
+      });
+    }
+
+    testWidgets(
+        'a slow animated image is told while something else keeps the '
+        'captures at 5 a second', (tester) async {
+      final frames = [
+        for (var i = 0; i < 8; i++)
+          (await tester.runAsync(
+              () => imageOf(gradient(16, 16 + i), 16, 16 + i)))!,
+      ];
+      final images = WireframeImages(
+          maxPending: 100, encoder: (rgba, w, h) async => null);
+      final capture = WireframeCapture()..images = images;
+      var now = DateTime.utc(2026);
+      // A new frame every 600 ms, seen by 5 captures a second.
+      for (var i = 0; i < 24; i++) {
+        await tester.pumpWidget(_screen([
+          _box(RawImage(image: frames[i ~/ 3].clone()), width: 16, height: 16),
+          Text('tick $i'),
+        ]));
+        _capture(capture, now);
+        now = now.add(const Duration(milliseconds: 200));
+      }
+      expect(images.all.length, lessThanOrEqualTo(4));
+    });
+
+    testWidgets(
+        'an image that changes now and then is not animated: every one of '
+        'its pictures is recorded', (tester) async {
+      final frames = [
+        for (var i = 0; i < 6; i++)
+          (await tester.runAsync(
+              () => imageOf(gradient(16, 16 + i), 16, 16 + i)))!,
+      ];
+      final images = WireframeImages(
+          maxPending: 100, encoder: (rgba, w, h) async => null);
+      final capture = WireframeCapture()..images = images;
+      var now = DateTime.utc(2026);
+      // A new photo every 5 s, with captures of the same one in between.
+      for (final frame in frames) {
+        for (var i = 0; i < 3; i++) {
+          await tester.pumpWidget(_screen([
+            _box(RawImage(image: frame.clone()), width: 16, height: 16),
+            Text('tick $i'),
+          ]));
+          _capture(capture, now);
+          now = now.add(Duration(milliseconds: i == 2 ? 4600 : 200));
+        }
+      }
+      expect(images.all.length, 6);
+    });
+
+    testWidgets(
+        'an animation that ends is recorded again: the image it rests on '
+        'gets its picture', (tester) async {
+      final frames = [
+        for (var i = 0; i < 6; i++)
+          (await tester.runAsync(
+              () => imageOf(gradient(16, 16 + i), 16, 16 + i)))!,
+      ];
+      final images = WireframeImages(maxPending: 100);
+      final capture = WireframeCapture()..images = images;
+      var now = DateTime.utc(2026);
+      Future<VNode> show(int i, int afterMs) async {
+        await tester.pumpWidget(_screen([
+          _box(RawImage(image: frames[i].clone()), width: 16, height: 16),
+        ]));
+        await _captureSettled(tester, capture, images, now);
+        final screen = _capture(capture, now);
+        now = now.add(Duration(milliseconds: afterMs));
+        return screen;
+      }
+
+      for (var i = 0; i < 5; i++) {
+        await show(i, 200);
+      }
+      // Told: the fifth frame is a placeholder.
+      expect(_pictureNodes(await show(5, 200)), isEmpty);
+      final told = images.all.length;
+      // It stays on its last frame.
+      expect(_pictureNodes(await show(5, 1000)), isEmpty);
+      await show(5, 1500);
+      expect(_pictureNodes(await show(5, 200)), hasLength(1));
+      expect(images.all.length, told + 1);
     });
 
     testWidgets('a frame starts at most maxNewPerFrame new pictures',

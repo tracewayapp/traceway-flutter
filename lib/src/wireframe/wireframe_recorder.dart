@@ -35,7 +35,7 @@ export 'wireframe_clip.dart' show WireframePointer, WireframePointerKind;
 /// segment plays on its own.
 class WireframeRecorder
     with WidgetsBindingObserver
-    implements ReplaySource, CaptureStatsSource {
+    implements ReplaySource, CaptureStatsSource, ChangeSource {
   WireframeRecorder({
     required this.rootKey,
     required int maxFrames,
@@ -43,10 +43,16 @@ class WireframeRecorder
     this.debug = false,
     this.screenName,
     DateTime Function()? now,
+    int Function()? uptimeMs,
   })  : fps = CapturePacer.clampFps(fps),
         _roots = WireframeRoots(rootKey),
         _maxFrames = maxFrames < 2 ? 2 : maxFrames,
-        _now = now ?? DateTime.now {
+        _now = now ?? DateTime.now,
+        _pacesOnWallClock = uptimeMs == null && now != null,
+        _uptimeMs = uptimeMs ??
+            (now == null
+                ? _stopwatchMs()
+                : () => now().millisecondsSinceEpoch) {
     if (fps > CapturePacer.maxFps) {
       debugOnce(
           'wireframe fps',
@@ -56,7 +62,7 @@ class WireframeRecorder
     _pacer = CapturePacer(
       fps: this.fps,
       read: _read,
-      nowMs: () => _now().millisecondsSinceEpoch,
+      nowMs: _uptimeMs,
       schedule: (delayMs, callback) {
         final timer = Timer(Duration(milliseconds: delayMs),
             () => guarded('wireframe capture', callback));
@@ -88,6 +94,19 @@ class WireframeRecorder
   /// The route on top, shown as the replay's address.
   final String? Function()? screenName;
   final DateTime Function() _now;
+
+  /// The pacer's clock: time that only moves forward, not the wall clock
+  /// the frames are stamped with ([_now]), which the user or the network
+  /// may set back, and the next capture would wait for as long. A test's
+  /// `now` paces too unless it gives its own.
+  final int Function() _uptimeMs;
+  final bool _pacesOnWallClock;
+
+  static int Function() _stopwatchMs() {
+    final watch = Stopwatch()..start();
+    return () => watch.elapsedMilliseconds;
+  }
+
   final int _maxFrames;
   final WireframeCapture _capture = WireframeCapture();
   final List<WireframeFrame> _frames = [];
@@ -221,6 +240,10 @@ class WireframeRecorder
 
   @override
   void resetCaptureStats() => _pacer.stats.reset();
+
+  /// Whether the pacer follows the clock the frames are stamped with.
+  @visibleForTesting
+  bool get pacesOnWallClock => _pacesOnWallClock;
 
   /// The pacer's interval now, for tests.
   @visibleForTesting
@@ -377,7 +400,7 @@ class WireframeRecorder
 
   void pointerMove(int pointer, Offset position, {required bool touch}) {
     final now = _now();
-    final ms = now.millisecondsSinceEpoch;
+    final ms = _uptimeMs();
     final last = _lastMoveMs[pointer];
     if (last != null && ms - last < _moveIntervalMs) return;
     _lastMoveMs[pointer] = ms;
@@ -425,6 +448,15 @@ class WireframeRecorder
         (since == null || !f.timestamp.isBefore(since)) &&
         (until == null || f.timestamp.isBefore(until)));
   }
+
+  @override
+  bool hasChanges({required DateTime since, required DateTime until}) =>
+      _frames.any((f) =>
+          f.screen != null &&
+          !f.timestamp.isBefore(since) &&
+          f.timestamp.isBefore(until)) ||
+      _pointers.any((p) =>
+          !p.timestamp.isBefore(since) && p.timestamp.isBefore(until));
 
   @override
   Future<SessionRecordingPayload?> captureRecording(

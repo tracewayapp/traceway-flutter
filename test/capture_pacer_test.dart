@@ -180,13 +180,14 @@ void main() {
         return starts.length == 2 ? 110000 : 5000;
       });
       pacer.markDirty();
-      clock.advanceTo(1300);
+      clock.advanceTo(1250);
       // Its length was its step (400 ms); the tick at 600 that the bank
-      // dropped takes none, and the bank holds the next read to 1200.
+      // dropped takes none, and the bank holds the next read to 1300:
+      // 110 ms are a tenth of the 1100 ms since 200.
       expect(pacer.stats.dropped, 1);
       expect(pacer.intervalMs, 400);
       clock.advanceTo(4000);
-      expect(starts.take(8), [0, 200, 1200, 1600, 2000, 2200, 2400, 2600]);
+      expect(starts.take(8), [0, 200, 1300, 1700, 2100, 2300, 2500, 2700]);
     });
 
     test(
@@ -248,11 +249,12 @@ void main() {
       expect(pacer.intervalMs, 200);
     });
 
-    test('the reads use at most 100 ms of the UI isolate in any second', () {
+    test('the reads use at most a tenth of the UI isolate', () {
       final clock = _Clock();
       final starts = <int>[];
       late CapturePacer pacer;
-      // One read takes 120 ms: the bank is spent until it leaves the second.
+      // One read takes 120 ms: the bank is spent until 1.2 s have passed,
+      // of which it is a tenth.
       pacer = _pacer(clock, () {
         starts.add(clock.now);
         pacer.markDirty();
@@ -260,12 +262,12 @@ void main() {
       });
       pacer.markDirty();
       clock.advanceTo(5000);
-      // The rate alone would have read at 400, 1400 and 2800: those ticks
-      // are dropped until the earlier read is a second old. Every read is
-      // heavy, so each but the first (whose length was its step already)
+      // The rate alone would have read at 400, 1600, 3200 and 4600: those
+      // ticks are dropped until the earlier read is paid back. Every read
+      // is heavy, so each but the first (whose length was its step already)
       // steps the rate down, to one a second.
-      expect(starts, [0, 1000, 2000, 3000, 4000, 5000]);
-      expect(pacer.stats.dropped, 3);
+      expect(starts, [0, 1200, 2400, 3600, 4800]);
+      expect(pacer.stats.dropped, 4);
       expect(pacer.intervalMs, 1000);
     });
 
@@ -330,8 +332,9 @@ void main() {
         pacer.markTyped();
       }
       clock.advanceTo(3000);
-      // The settle at 600 finds the 120 ms read at 0 still in the second.
-      expect(starts, [0, 1000]);
+      // The settle at 600 finds the 120 ms read at 0 not paid back yet:
+      // it is a tenth of the time at 1200.
+      expect(starts, [0, 1200]);
     });
 
     test('a capture after the last keystroke makes the settle unnecessary',
@@ -382,6 +385,105 @@ void main() {
           5);
       expect(WireframeRecorder(rootKey: GlobalKey(), maxFrames: 2, fps: 0).fps,
           5);
+    });
+  });
+
+  group('CapturePacer, the time bank carries an overdraw', () {
+    test(
+        'reads of 300 ms take a tenth of the isolate, not one read a second',
+        () {
+      final clock = _Clock();
+      final starts = <int>[];
+      late CapturePacer pacer;
+      // A screen that is always dirty and takes 300 ms to read.
+      pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        pacer.markDirty();
+        return 300000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(30000);
+      // 30 s hold 3 s of reads: 10 of them, and the one that overdraws.
+      expect(starts.length, lessThanOrEqualTo(11));
+      expect(_gaps(starts).every((gap) => gap >= 3000), isTrue,
+          reason: 'gaps ${_gaps(starts)}');
+    });
+
+    test('one read of 300 ms is paid back before the next read', () {
+      final clock = _Clock();
+      final starts = <int>[];
+      late CapturePacer pacer;
+      // 5 ms a read; the second, at 200, takes 300 ms.
+      pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        pacer.markDirty();
+        return starts.length == 2 ? 300000 : 5000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(8000);
+      expect(starts.take(2), [0, 200]);
+      // 305 ms of reads since 0: a tenth of the time once 3050 ms passed.
+      expect(starts[2], greaterThanOrEqualTo(3050));
+      // Fast reads bring the rate back.
+      expect(pacer.intervalMs, 200);
+    });
+
+    test(
+        'settle captures of 90 ms, one after the other, stay within a tenth '
+        'of the isolate too', () {
+      final clock = _Clock();
+      final starts = <int>[];
+      late CapturePacer pacer;
+      // A list flicked again and again: every read ends in a new rest.
+      pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        pacer.markSettled();
+        return 90000;
+      });
+      pacer.markSettled();
+      clock.advanceTo(20000);
+      // 20 s hold 2 s of reads, and the last read's own length.
+      expect(starts.length * 90, lessThanOrEqualTo(2000 + 90),
+          reason: 'starts $starts');
+    });
+
+    test('reads within the bank are not held back', () {
+      final clock = _Clock();
+      final starts = <int>[];
+      late CapturePacer pacer;
+      // 15 ms a read at 5 a second: 75 ms a second.
+      pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        pacer.markDirty();
+        return 15000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(10000);
+      expect(pacer.stats.dropped, 0);
+      expect(pacer.stats.medianRate, anyOf(5.0, 2.5));
+    });
+
+    test(
+        'a read longer than the interval is followed by one read, not one '
+        'per tick it covered', () {
+      final clock = _Clock();
+      final starts = <int>[];
+      late CapturePacer pacer;
+      // The read at 0 holds the isolate for 700 ms: the frames drawn
+      // meanwhile mark the screen dirty, as do the ones after it.
+      pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        if (starts.length == 1) clock.now += 700;
+        pacer.markDirty();
+        return starts.length == 1 ? 700000 : 1000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(999);
+      // The ticks due at 200, 400 and 600 are not made up for when the
+      // read returns at 700: the one tick then is dropped by the bank.
+      expect(starts, [0]);
+      expect(pacer.stats.dropped, 1);
+      expect(pacer.settled, isFalse);
     });
   });
 
@@ -562,6 +664,45 @@ void main() {
       expect(recorder.bufferedFrameCount, frames + 1);
       await tester.pumpAndSettle();
       recorder.stop();
+    });
+
+    testWidgets(
+        'the wall clock set back an hour does not hold the captures back',
+        (tester) async {
+      final key = GlobalKey();
+      final label = ValueNotifier('one');
+      await tester.pumpWidget(RepaintBoundary(
+          key: key,
+          child: Directionality(
+              textDirection: TextDirection.ltr,
+              child: ValueListenableBuilder<String>(
+                  valueListenable: label,
+                  builder: (_, text, __) => Text(text)))));
+      // The wall clock the frames are stamped with, and time as it passes.
+      var wall = DateTime.utc(2026, 1, 1, 12);
+      final recorder = WireframeRecorder(
+          rootKey: key,
+          maxFrames: 10,
+          now: () => wall,
+          uptimeMs: () => tester.binding.clock.now().millisecondsSinceEpoch)
+        ..start();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(recorder.captureAttributes['traceway.replay.captures'], 1);
+      // The user, or the network's time, sets the clock back.
+      wall = wall.subtract(const Duration(hours: 1));
+      label.value = 'two';
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(recorder.captureAttributes['traceway.replay.captures'], 2);
+      expect(recorder.bufferedFrameCount, 2);
+      recorder.stop();
+    });
+
+    test('a recorder paces on a clock of its own, not on the wall clock',
+        () {
+      // Nothing is injected, as in an app.
+      final recorder = WireframeRecorder(rootKey: GlobalKey(), maxFrames: 2);
+      expect(recorder.pacesOnWallClock, isFalse);
     });
 
     testWidgets('a picture that becomes ready waits for the next tick',
