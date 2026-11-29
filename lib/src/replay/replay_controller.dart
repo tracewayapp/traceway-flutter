@@ -103,14 +103,19 @@ class ReplayController {
     final effective =
         mode == Mode.stream && !sessionSampled ? Mode.buffer : mode;
     final previous = _mode;
-    if (previous == Mode.stream &&
-        effective != Mode.stream &&
-        !_sessionStarting) {
-      // What was recorded since the last segment still belongs to the
-      // session that was streaming. A session that starts outside the
-      // sample has streamed nothing: the one before it uploaded its last
-      // segment when it ended.
-      _cutSegment();
+    if (previous == Mode.stream && effective != Mode.stream) {
+      if (_sessionStarting) {
+        // A session that starts outside the sample streamed only for the
+        // moment between its start and this call, with the mode of the
+        // session before it, which uploaded its last segment when it
+        // ended: nothing of this one is uploaded, and it buffers as if it
+        // had begun that way.
+        _sessionCursor = null;
+      } else {
+        // What was recorded since the last segment still belongs to the
+        // session that was streaming.
+        _cutSegment();
+      }
     }
     _sessionStarting = false;
     _mode = effective;
