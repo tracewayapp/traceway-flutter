@@ -18,15 +18,21 @@ typedef PacerSchedule = void Function() Function(
 ///   rolling second, and ticks are dropped while it is spent;
 /// - what drives the backoff is the bank and the processing: a dropped tick,
 ///   or a capture taking longer than the interval, doubles the interval,
-///   down to one capture a second ([floorIntervalMs]). A read over
-///   [slowReadUs] is one step down from the full rate, no more, and not
-///   even that once the last [recoverAfter] reads fit the bank at the full
-///   rate; the rate comes back, a step after [recoverAfter] captures in a
-///   row, once reads that long fit the bank at the faster rate;
-/// - settle captures: when a scroll comes to rest ([markSettled]) or typing
-///   pauses ([markTyped], [typingSettleMs] after the last keystroke), one
-///   capture as soon as [baseIntervalMs] since the last and the bank allow,
-///   whatever the backoff, so the replay shows where things came to rest.
+///   down to one capture a second ([floorIntervalMs]). One heavy capture
+///   (the first of a new route) is one step, however many ticks its cost
+///   holds back: the doubling compounds only while further ticks in a row
+///   find the previous capture still processing, or while the next
+///   captures are heavy too. A read over [slowReadUs] is one step down
+///   from the full rate, no more, and not even that once the last
+///   [recoverAfter] reads fit the bank at the full rate; the rate comes
+///   back, a step after [recoverAfter] captures in a row, once reads that
+///   long fit the bank at the faster rate;
+/// - settle captures: when a scroll comes to rest ([markSettled]), the
+///   route changes (the recorder calls [markSettled] after the new route's
+///   first frame) or typing pauses ([markTyped], [typingSettleMs] after the
+///   last keystroke), one capture as soon as [baseIntervalMs] since the
+///   last and the bank allow, whatever the backoff, so the replay shows the
+///   new screen and where things came to rest.
 ///
 /// It measures every capture ([stats]): the time since the previous start,
 /// the read on this isolate, and the whole capture.
@@ -72,6 +78,13 @@ class CapturePacer {
   int _processedStartMs = 0;
   int _processedReadUs = 0;
   int _fast = 0;
+
+  /// The last capture lowered the rate already: on its own, a capture
+  /// lowers it one step at most.
+  bool _stepped = false;
+
+  /// Ticks dropped in a row while the last capture is still processing.
+  int _busyTicks = 0;
 
   /// Captures in a row whose read would fit the bank at the full rate.
   int _fitAtFullRate = 0;
@@ -173,21 +186,30 @@ class CapturePacer {
     final now = _nowMs();
     if (_busy) {
       // Never queued: this tick is lost, the next one reads the screen,
-      // and the captures slow down.
+      // and the captures slow down: one step for this capture, and one
+      // more for each further tick in a row that still finds it busy.
       stats.dropped++;
-      _backOff();
+      if (_busyTicks++ > 0) {
+        _backOff();
+      } else {
+        _stepDown();
+      }
       _arm(atLeastMs: _settle ? baseIntervalMs : _intervalMs);
       return;
     }
     final refill = _bankRefillMs(now);
     if (refill > 0) {
+      // The reads of the last second spent the bank: the last capture's
+      // step, if it has not taken it yet.
       stats.dropped++;
-      _backOff();
+      _stepDown();
       _arm(atLeastMs: refill);
       return;
     }
     _dirty = false;
     _settle = false;
+    _stepped = false;
+    _busyTicks = 0;
     final last = _lastStartMs;
     if (last != null) stats._since(now - last);
     _lastStartMs = now;
@@ -230,7 +252,13 @@ class CapturePacer {
 
   void _backOff() {
     _fast = 0;
+    _stepped = true;
     _intervalMs = min(_intervalMs * 2, _ceilingMs);
+  }
+
+  /// The last capture's one step down, unless it took it already.
+  void _stepDown() {
+    if (!_stepped) _backOff();
   }
 
   void _finished(int readUs, int totalUs) {
@@ -239,14 +267,16 @@ class CapturePacer {
     _fitAtFullRate =
         readUs * 1000 ~/ baseIntervalMs <= bankUs ? _fitAtFullRate + 1 : 0;
     if (totalUs > _intervalMs * 1000) {
-      // Still being processed when the next tick was due.
-      _backOff();
+      // Still being processed when the next tick was due: one step, which
+      // a tick that found it busy may have taken already.
+      _stepDown();
     } else if (readUs > slowReadUs &&
         _intervalMs < 2 * baseIntervalMs &&
         _fitAtFullRate <= recoverAfter) {
       // A long read: one step down from the full rate, no further. Reads
       // this long that keep fitting the bank are this device's normal.
       _fast = 0;
+      _stepped = true;
       _intervalMs = min(2 * baseIntervalMs, _ceilingMs);
     } else if (_intervalMs > baseIntervalMs &&
         readUs * 1000 ~/ faster <= bankUs) {

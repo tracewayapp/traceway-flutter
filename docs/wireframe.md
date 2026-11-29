@@ -13,11 +13,15 @@ A wireframe records what the app paints, not its pixels. A frame the app drew, a
 - a tick that comes while the previous capture is still being processed is dropped, never queued;
 - the reads may use at most 100 ms of the UI isolate in any rolling second; ticks are dropped while that is spent;
 - the bank and the processing drive the backoff: a dropped tick, or a capture longer than the interval, doubles the
-  interval, down to one capture a second. A read over 8 ms is one step down from the full rate, no more (and none
-  once the last three reads fit the bank at the full rate); three captures in a row whose reads fit the bank at the
-  faster rate halve the interval again;
-- settle captures: when a scroll comes to rest or typing pauses (300 ms after the last change to the focused text
-  field), one capture as soon as 200 ms since the last one and the bank allow, whatever the backoff.
+  interval, down to one capture a second. One heavy capture (the first of a new route) is one step, however many
+  ticks its cost holds back; the doubling compounds only while further ticks in a row find the previous capture
+  still processing, or while the next captures are heavy too. A read over 8 ms is one step down from the full rate,
+  no more (and none once the last three reads fit the bank at the full rate); three captures in a row whose reads
+  fit the bank at the faster rate halve the interval again;
+- settle captures: when a scroll comes to rest, a route is pushed, popped or replaced (through
+  `Traceway.navigatorObserver` or `Traceway.recordNavigation`; the capture comes after the new route's first frame),
+  or typing pauses (300 ms after the last change to the focused text field), one capture as soon as 200 ms since
+  the last one and the bank allow, whatever the backoff.
 
 The read is one walk of the tree into immutable `VNode`s on the UI isolate. The diff against the previous frame, the
 serialisation, the picture limit and the size of a clip of more than 8 frames run on a background isolate; pictures

@@ -165,6 +165,25 @@ class WireframeRecorder
   /// the rate and the time bank allow, whatever the backoff.
   void markSettled() => _captureSoon();
 
+  bool _routeSettleDue = false;
+
+  /// A route was pushed, popped or replaced: the screen is dirty now, and
+  /// once the next frame has built the new route it is captured as a settle
+  /// capture, as soon as 200 ms since the last capture and the time bank
+  /// allow, whatever the backoff.
+  void routeChanged() {
+    if (!_running || _paused) return;
+    markDirty();
+    if (_routeSettleDue) return;
+    _routeSettleDue = true;
+    final binding = SchedulerBinding.instance;
+    binding.addPostFrameCallback((_) {
+      _routeSettleDue = false;
+      guarded('wireframe route', _captureSoon);
+    });
+    binding.ensureVisualUpdate();
+  }
+
   /// The text field being typed into, and its text after the last frame:
   /// a change between two frames is a keystroke.
   EditableTextState? _typingField;

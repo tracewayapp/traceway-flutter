@@ -1655,6 +1655,15 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   void recordNavigationEvent(NavigationEvent event) =>
       guarded('navigation', () => _recordNavigationEvent(event));
 
+  /// A route was pushed, popped or replaced (whether or not navigation is
+  /// recorded): the wireframe recorder captures the new screen once it has
+  /// built, whatever its backoff.
+  void routeChanged() => guarded('replay route', () {
+        if (_replay.source case final WireframeRecorder recorder) {
+          recorder.routeChanged();
+        }
+      });
+
   void _recordNavigationEvent(NavigationEvent event) {
     _sessions?.markActivity();
     // A removal takes a route out of the stack without the user arriving

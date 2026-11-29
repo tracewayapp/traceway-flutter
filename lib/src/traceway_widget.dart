@@ -150,6 +150,7 @@ class Traceway extends StatefulWidget {
     guarded('recordNavigation', () {
       final client = TracewayClient.instance;
       if (client == null) return;
+      if (action != 'remove') client.routeChanged();
       client.recordNavigationEvent(NavigationEvent(
         action: action,
         from: from ?? client.currentScreen,
