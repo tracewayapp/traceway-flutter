@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 
+import '../core/timed_post.dart';
 import '../guarded.dart';
 
 class RecordingSegment {
@@ -211,17 +212,19 @@ class RecordingsTransport {
     try {
       final body = await _body(batch);
       if (generation != _generation) return null;
-      response = await _http
-          .post(
-            Uri.parse(url),
-            headers: {
-              'Content-Type': 'application/json',
-              'Content-Encoding': 'gzip',
-              'Authorization': 'Bearer $token',
-            },
-            body: body,
-          )
-          .timeout(const Duration(seconds: 30));
+      // Past its time the upload is aborted: what is left of a clip does
+      // not keep going up behind the retry.
+      response = await postWithTimeout(
+        _http,
+        Uri.parse(url),
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Encoding': 'gzip',
+          'Authorization': 'Bearer $token',
+        },
+        body: body,
+        timeout: const Duration(seconds: 30),
+      );
     } catch (_) {
       return _retryDelay(batch, null);
     }

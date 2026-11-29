@@ -7,6 +7,7 @@ import 'package:dartastic_opentelemetry/proto/opentelemetry_proto_dart.dart'
 import 'package:http/http.dart' as http;
 
 import '../core/endpoints.dart';
+import '../core/timed_post.dart';
 import '../otel/events.dart';
 import '../sdk_version.dart';
 
@@ -27,6 +28,9 @@ const List<Duration> liveRetryDelays = [
   Duration(seconds: 1),
 ];
 
+/// How long one OTLP request may take. Past it the request is aborted.
+const Duration otlpTimeout = Duration(seconds: 10);
+
 /// Posts one OTLP/HTTP protobuf request to [destination], gzipped, trying
 /// again after each of [retryDelays] while the failure may pass. Returns the
 /// last status code, 0 when no answer came.
@@ -40,18 +44,18 @@ Future<int> postOtlp(
   var status = 0;
   for (var attempt = 0;; attempt++) {
     try {
-      final response = await client
-          .post(
-            Uri.parse(destination.url),
-            headers: {
-              'User-Agent': otlpUserAgent,
-              ...destination.headers,
-              'Content-Type': 'application/x-protobuf',
-              'Content-Encoding': 'gzip',
-            },
-            body: compressed,
-          )
-          .timeout(const Duration(seconds: 10));
+      final response = await postWithTimeout(
+        client,
+        Uri.parse(destination.url),
+        headers: {
+          'User-Agent': otlpUserAgent,
+          ...destination.headers,
+          'Content-Type': 'application/x-protobuf',
+          'Content-Encoding': 'gzip',
+        },
+        body: compressed,
+        timeout: otlpTimeout,
+      );
       status = response.statusCode;
     } catch (_) {
       status = 0;

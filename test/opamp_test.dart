@@ -291,5 +291,35 @@ void main() {
       expect(c.isRunning, isTrue);
       c.stop();
     });
+
+    testWidgets(
+        'a server that asks for the full state with every answer is polled '
+        'at once only once, then at the shortest interval', (tester) async {
+      // The fake clock's timers: a poll in a loop would never let 10 s
+      // pass, so the server stops asking after 200 answers.
+      final c = client((_, index) async => http.Response.bytes(
+          encodeServerToAgent(
+              heartbeatIntervalSeconds: 300,
+              flags: index < 200 ? serverFlagReportFullState : 0),
+          200));
+      c.start();
+      await tester.pump(const Duration(seconds: 10));
+      // The poll, and the one it was asked for at once.
+      expect(requests, hasLength(2));
+      await tester.pump(const Duration(seconds: 60));
+      expect(requests, hasLength(4));
+      c.stop();
+    });
+
+    testWidgets('a config that is new with every answer is not reported in a '
+        'loop either', (tester) async {
+      final c = client((_, index) async =>
+          index < 200 ? config([index % 250, index ~/ 250]) : http.Response.bytes(
+              encodeServerToAgent(heartbeatIntervalSeconds: 300), 200));
+      c.start();
+      await tester.pump(const Duration(seconds: 10));
+      expect(requests, hasLength(2));
+      c.stop();
+    });
   });
 }

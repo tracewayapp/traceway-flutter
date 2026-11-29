@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import '../core/ids.dart';
+import '../core/timed_post.dart';
 import '../guarded.dart';
 import 'messages.dart';
 
@@ -97,6 +98,9 @@ class OpampHttpClient {
   Future<void>? _inFlight;
   bool _stopped = true;
 
+  /// The last answer already made the client poll again at once.
+  bool _polledAtOnce = false;
+
   int get pollIntervalMs => _intervalMs;
   bool get isRunning => !_stopped;
   Uint8List get instanceUid => _uid;
@@ -166,17 +170,17 @@ class OpampHttpClient {
         remoteConfigStatus: _status,
         customCapabilities: customCapabilities,
       ));
-      response = await _http
-          .post(
-            Uri.parse(endpoint),
-            headers: {
-              ...headers,
-              'Content-Type': 'application/x-protobuf',
-              'OpAMP-Instance-UID': bytesToUuid(_uid),
-            },
-            body: body,
-          )
-          .timeout(requestTimeout);
+      response = await postWithTimeout(
+        _http,
+        Uri.parse(endpoint),
+        headers: {
+          ...headers,
+          'Content-Type': 'application/x-protobuf',
+          'OpAMP-Instance-UID': bytesToUuid(_uid),
+        },
+        body: body,
+        timeout: requestTimeout,
+      );
     } catch (_) {
       _backOff(null);
       return;
@@ -258,9 +262,14 @@ class OpampHttpClient {
     // client always sends its full state, so it only needs to poll again. A
     // freshly applied config is reported straight away for the same reason.
     if (reportNow || (message.flags & serverFlagReportFullState) != 0) {
-      _schedule(0);
+      // At once, once: a server that asks again every time (or offers a
+      // new config with every answer) is polled at the shortest interval,
+      // not in a loop.
+      _schedule(_polledAtOnce ? _minIntervalMs : 0);
+      _polledAtOnce = true;
       return;
     }
+    _polledAtOnce = false;
     _schedule(_intervalMs);
   }
 
