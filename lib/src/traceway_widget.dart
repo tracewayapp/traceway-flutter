@@ -314,13 +314,34 @@ class Traceway extends StatefulWidget {
       start();
       return;
     }
+    final logs = options.captureLogs ? buildLogZoneSpec() : null;
+    if (identical(Zone.current, Zone.root)) {
+      // From a `main()` in the root zone, the usual one, the app's zone
+      // only records what is printed. It is not an error zone: a future
+      // `main()` made before `run` that fails still completes inside the
+      // app (an error does not cross into an error zone, so a
+      // `FutureBuilder` on it would wait for ever), and the app's uncaught
+      // errors reach `PlatformDispatcher.onError`, where the SDK records
+      // them, as they do when the app set the binding up itself.
+      runZoned(
+        () {
+          WidgetsFlutterBinding.ensureInitialized();
+          start();
+        },
+        zoneSpecification: logs,
+      );
+      return;
+    }
+    // Inside a zone of the app's own, uncaught errors go to that zone's
+    // handler and may never reach the platform's: they are recorded here
+    // first and handed on.
     runZonedGuarded(
       () {
         WidgetsFlutterBinding.ensureInitialized();
         start();
       },
       errorHandler.handleZoneError,
-      zoneSpecification: options.captureLogs ? buildLogZoneSpec() : null,
+      zoneSpecification: logs,
     );
   }
 
