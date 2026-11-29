@@ -210,11 +210,34 @@ class TelemetryRouter {
     guarded('triggers', () => hooks.observe(observed));
     _observing = nested;
     if (observed.routed == Routed.stream) _send(observed.item);
-    if (!nested && _flushHeld) {
+    if (nested) return;
+    if (_flushHeld) {
       _flushHeld = false;
       unawaited(settle());
     }
+    if (_afterSend.isNotEmpty) {
+      final actions = List.of(_afterSend);
+      _afterSend.clear();
+      for (final action in actions) {
+        guarded('after send', action);
+      }
+    }
   }
+
+  /// Runs [action] once the record whose triggers are running was sent, in
+  /// the same turn; at once when no record's triggers are running. For
+  /// what a trigger flushes without this router (the breadcrumbs restored
+  /// from the last run, which go to the disk queue): written after the
+  /// issue that flushed them, they leave after it.
+  void afterSend(void Function() action) {
+    if (_observing) {
+      _afterSend.add(action);
+    } else {
+      action();
+    }
+  }
+
+  final List<void Function()> _afterSend = [];
 
   /// Whether a record's triggers are running, and whether they flushed the
   /// buffer: what they took waits in [_flushedLogs] and [_flushedSpans].

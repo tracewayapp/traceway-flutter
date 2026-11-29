@@ -2770,6 +2770,11 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
 
   /// Uploads what the last run left in the buffer for this session, within
   /// the window, through the outbox so a failed upload is retried.
+  ///
+  /// They are taken now and queued once the record whose trigger flushed
+  /// them was sent, in the same turn: the queue sends its batches oldest
+  /// first, and an issue written after its breadcrumbs left after them,
+  /// when the server may already have spent what it admits per client.
   void _flushRestored(int sinceMs, Set<String>? signals, int untilMs) {
     final persisted = _persisted;
     final outbox = _outbox;
@@ -2778,20 +2783,29 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
         persisted.take(sinceMs, signals, untilMs, _control.canExport);
     if (bodies.isEmpty) return;
     final traceway = _splitsLogs ? _tracewayOutbox : null;
-    bodies.forEach((kind, requests) {
-      for (final body in requests) {
-        if (kind != 'logs' || traceway == null) {
-          outbox.add(kind, body);
-          continue;
+    void queue() {
+      bodies.forEach((kind, requests) {
+        for (final body in requests) {
+          if (kind != 'logs' || traceway == null) {
+            outbox.add(kind, body);
+            continue;
+          }
+          final (own, rest) = splitLogsRequest(body);
+          if (own != null) traceway.add(kind, own);
+          if (rest != null) outbox.add(kind, rest);
         }
-        final (own, rest) = splitLogsRequest(body);
-        if (own != null) traceway.add(kind, own);
-        if (rest != null) outbox.add(kind, rest);
+      });
+      unawaited(guardedAsync('outbox drain', outbox.drain));
+      if (traceway != null) {
+        unawaited(guardedAsync('outbox drain', traceway.drain));
       }
-    });
-    unawaited(guardedAsync('outbox drain', outbox.drain));
-    if (traceway != null) {
-      unawaited(guardedAsync('outbox drain', traceway.drain));
+    }
+
+    final router = _router;
+    if (router == null) {
+      queue();
+    } else {
+      router.afterSend(queue);
     }
   }
 
