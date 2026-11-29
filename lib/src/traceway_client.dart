@@ -1510,7 +1510,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       return;
     }
     if (_shutdown) return;
-    _printed.add((line, DateTime.now(), Context.current));
+    _printed
+        .add((line, DateTime.now(), Context.current, _loggedThisTurn.length));
     _endTurnLater();
   }
 
@@ -1518,8 +1519,24 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   /// `package:logging` records published in this turn of the event loop.
   /// A line waits at most until the turn ends, or until anything else is
   /// recorded: an error thrown right after it still comes after it.
-  final List<(String, DateTime, Context)> _printed = [];
+  ///
+  /// With a line goes how many records were published before it: the
+  /// record it may echo is one of those around that place.
+  final List<(String, DateTime, Context, int)> _printed = [];
   final List<String> _loggedThisTurn = [];
+
+  /// A printed line is compared with the [_echoWindow] records before and
+  /// after the place it was printed at, where the record an app prints
+  /// from its listener is, and with the turn's other records only for
+  /// this many comparisons a turn: a loop that logs thousands of records
+  /// does not compare every line with every record.
+  static const int _echoComparisons = 16384;
+  static const int _echoWindow = 64;
+  int _turnComparisons = 0;
+
+  /// Comparisons of a printed line with a logging record so far.
+  @visibleForTesting
+  int echoComparisons = 0;
   bool _turnEnding = false;
   StreamSubscription<logging.LogRecord>? _loggingSubscription;
 
@@ -1534,6 +1551,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       _turnEnding = false;
       guarded('printed lines', _recordPrinted);
       _loggedThisTurn.clear();
+      _turnComparisons = 0;
     });
   }
 
@@ -1541,13 +1559,36 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     if (_printed.isEmpty) return;
     final lines = List.of(_printed);
     _printed.clear();
-    for (final (line, time, context) in lines) {
-      if (_loggedThisTurn.any((message) => _echoes(line, message))) continue;
+    for (final (line, time, context, at) in lines) {
+      if (_echoesLogged(line, at)) continue;
       _emitLog(line, TracewayLogLevel.info,
           time: time,
           context: context,
           attributes: const {'log.source': 'print'});
     }
+  }
+
+  /// Whether [line], printed after [at] records of this turn, is the app
+  /// printing one of the turn's logging records.
+  bool _echoesLogged(String line, int at) {
+    final logged = _loggedThisTurn;
+    // Where an app that prints from its listener has it: the record just
+    // before the line, or the one just after.
+    final from = max(0, at - _echoWindow);
+    final to = min(logged.length, at + _echoWindow);
+    for (var i = to - 1; i >= from; i--) {
+      echoComparisons++;
+      if (_echoes(line, logged[i])) return true;
+    }
+    // Then the turn's other records, while the turn can afford it.
+    for (var i = 0; i < logged.length; i++) {
+      if (i >= from && i < to) continue;
+      if (_turnComparisons >= _echoComparisons) return false;
+      _turnComparisons++;
+      echoComparisons++;
+      if (_echoes(line, logged[i])) return true;
+    }
+    return false;
   }
 
   /// Whether [line] is the app printing a logging record with [message]

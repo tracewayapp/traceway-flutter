@@ -207,6 +207,51 @@ void main() {
       });
     }
 
+    for (final appListensFirst in [true, false]) {
+      test(
+          'thousands of records logged and printed in one turn are each '
+          'recorded once, without comparing every line with every record '
+          '(app listens ${appListensFirst ? 'before' : 'after'} the SDK)',
+          () async {
+        const count = 3000;
+        late StreamSubscription<LogRecord> printing;
+        void listen() => printing = inLogZone(() => Logger.root.onRecord
+            .listen((r) => print('${r.level.name}: ${r.time}: ${r.message}')));
+        Harness h;
+        if (appListensFirst) {
+          listen();
+          h = await startHarness();
+        } else {
+          h = await startHarness();
+          listen();
+        }
+        addTearDown(() => printing.cancel());
+
+        inLogZone(() {
+          final log = Logger('import');
+          for (var i = 0; i < count; i++) {
+            log.info('imported row $i of the catalogue');
+          }
+          print('an unrelated line');
+        });
+        await Future<void>.delayed(Duration.zero);
+        // Every line with every record would be 9 million comparisons.
+        expect(h.client.echoComparisons, lessThanOrEqualTo(count * 128 + 128));
+        await flushWithError(h);
+        final records = h.named(null).toList();
+        expect(
+            records.where((r) => attr(r, 'log.source') == 'print').map((r) => r.body),
+            ['an unrelated line']);
+        // The buffer may not hold all 3000; the ones it holds came once.
+        final logged = records
+            .where((r) => attr(r, 'log.source') == 'logging')
+            .map((r) => '${r.body}')
+            .toList();
+        expect(logged, isNotEmpty);
+        expect(logged.toSet(), hasLength(logged.length));
+      });
+    }
+
     test('a line printed just before an issue leaves with it', () async {
       final h = await startHarness();
       inLogZone(() {
