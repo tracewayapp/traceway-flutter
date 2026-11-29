@@ -647,6 +647,81 @@ void main() {
       expect(allText(screen), isNot(contains('hunter2')));
     });
 
+    testWidgets('maskAllInputs masks a read-only field; SelectableText is shown',
+        (tester) async {
+      final birth = TextEditingController(text: '1990-01-01');
+      final iban = TextEditingController(text: 'DE89 3704');
+      addTearDown(birth.dispose);
+      addTearDown(iban.dispose);
+      await tester.pumpWidget(_app(Scaffold(
+        body: Column(children: [
+          // Filled by a date picker, a keypad of the app's own, a sheet.
+          TextField(readOnly: true, controller: birth),
+          CupertinoTextField(readOnly: true, controller: iban),
+          TextFormField(readOnly: true, initialValue: '4111 1111'),
+          const SelectableText('Read-only words'),
+        ]),
+      )));
+      final capture = WireframeCapture();
+      var text = allText(_capture(capture));
+      expect(text, contains('Read-only words'));
+      for (final value in ['1990-01-01', 'DE89 3704', '4111 1111']) {
+        expect(text, isNot(contains(value)), reason: value);
+      }
+      expect(text, contains('**********'));
+      // The same rule for a video's mask regions.
+      final regions = maskRegionsIn(_rootKey.currentContext!,
+          maskAllInputs: true);
+      expect(
+          [for (final region in regions) region.rect],
+          unorderedEquals([
+            for (final value in ['1990-01-01', 'DE89 3704', '4111 1111'])
+              tester.getRect(find.byWidgetPredicate((w) =>
+                  w is EditableText && w.controller.text == value)),
+          ]));
+
+      capture.maskAllInputs = false;
+      text = allText(_capture(capture));
+      expect(text, contains('1990-01-01'));
+      expect(maskRegionsIn(_rootKey.currentContext!), isEmpty);
+    });
+
+    testWidgets('a mask inside a Hero flies with it', (tester) async {
+      // The shuttle of a flight is the destination hero's child, built in
+      // the Navigator's overlay: a mask inside the Hero is part of it.
+      Widget page(String title, {double top = 0}) => Scaffold(
+            body: Column(children: [
+              SizedBox(height: top),
+              Text(title),
+              const Hero(
+                  tag: 'h', child: TracewayMask(child: Text('Jane Doe'))),
+            ]),
+          );
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(RepaintBoundary(
+        key: _rootKey,
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          navigatorKey: nav,
+          home: page('list'),
+        ),
+      ));
+      nav.currentState!.push(
+          MaterialPageRoute<void>(builder: (_) => page('detail', top: 300)));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      // In flight: both heroes are placeholders, only the shuttle shows it.
+      final shuttle = tester.getRect(find.text('Jane Doe'));
+      final text = allText(_capture(WireframeCapture()));
+      expect(text, isNot(contains('Jane Doe')));
+      expect(text, contains('**** ***'));
+      expect(
+          maskRegionsIn(_rootKey.currentContext!)
+              .any((region) => region.rect == shuttle),
+          isTrue);
+      await tester.pumpAndSettle();
+    });
+
     testWidgets('a marker key masks like TracewayMask', (tester) async {
       final picture =
           (await tester.runAsync(() => createTestImage(width: 4, height: 4)))!;

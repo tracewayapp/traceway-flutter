@@ -156,7 +156,7 @@ What a frame does with an image is decided when it is captured, so a picture rec
 - `TracewayMask(child: …)` (blur), or `ValueKey('traceway-mask')` on any widget: the layout stays, every non-space character of its text becomes `*`, and its images are placeholders. A marker key on a widget masks it as a `TracewayMask` around it would.
 - A mask covers its subtree. Tap records leave out the shown text, label and keys of a masked widget, and a marker key is never reported as a widget's id. `TracewayPrivacyMask` is a deprecated alias of `TracewayMask`.
 - Video clips use the same masks: `maskRegionsIn` walks the elements under the recorded `RepaintBoundary` as each frame is taken and pixelates or fills the bounds each mask was painted at. A mask whose render object is a sliver has no box: its region is the sliver's paint bounds, the part of the viewport it paints, and none while it is scrolled out of view.
-- `replay.maskAllInputs` (on by default, as rrweb's `maskAllInputs`) replaces every non-space character typed into an editable field with `*`; read-only text (`SelectableText`) is shown. Obscured fields always show their obscuring character. Turning it on drops the frames held and the clips not yet uploaded, and captures the screen again at once.
+- `replay.maskAllInputs` (on by default, as rrweb's `maskAllInputs`) replaces every non-space character of a text field's content with `*`, a read-only field's too (one the app fills from a date picker, a keypad of its own or a sheet); a `SelectableText` is text the app shows, not a field, and is shown. Obscured fields always show their obscuring character. Turning it on drops the frames held and the clips not yet uploaded, and captures the screen again at once.
 
 ## Scrolling
 

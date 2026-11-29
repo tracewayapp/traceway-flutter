@@ -987,8 +987,8 @@ class WireframeCapture {
     var text = span?.toPlainText(includeSemanticsLabels: false) ?? '';
     if (ro.obscureText) {
       text = ro.obscuringCharacter * text.characters.length;
-    } else if ((maskAllInputs && !ro.readOnly) || s.maskText) {
-      // Read-only text (SelectableText) is shown, not typed.
+    } else if (s.maskText || (maskAllInputs && isMaskedInput(element, ro))) {
+      // A SelectableText is shown, not a field; a read-only field is one.
       text = _mask(text, true);
     }
     final css = _textCss(base, ro.preferredLineHeight, ro.textScaler,
