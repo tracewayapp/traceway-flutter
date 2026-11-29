@@ -3165,6 +3165,16 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     unawaited(guardedAsync('spans flush', () => _spanSink?.forceFlush()));
   }
 
+  /// Whether a hidden app has left: on Linux, macOS and Windows Flutter
+  /// only ever says inactive (the window lost the focus) and hidden (it is
+  /// minimized, or on a desktop that is not shown), never paused or
+  /// detached, so what a phone does when it is paused is done when the
+  /// window is hidden. On a phone hidden is a step on the way to paused.
+  static bool get _leavesWhenHidden =>
+      defaultTargetPlatform == TargetPlatform.linux ||
+      defaultTargetPlatform == TargetPlatform.macOS ||
+      defaultTargetPlatform == TargetPlatform.windows;
+
   /// Each step on its own: what fails in one (a recorder, a disk) leaves
   /// the others, and the app's other observers, unaffected.
   @override
@@ -3188,7 +3198,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       // told it is paused, so the session is stored now too.
       _leaveForeground();
     } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.detached) {
+        state == AppLifecycleState.detached ||
+        (state == AppLifecycleState.hidden && _leavesWhenHidden)) {
       guarded('replay pause', _replay.onPaused);
       // The session and its memory peak are stored before the metrics are
       // sent: the process may not live to see the answer.

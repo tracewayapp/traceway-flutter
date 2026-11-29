@@ -15,6 +15,13 @@ abstract interface class ChangeSource {
   /// a screen that differs from the one before it, the app leaving, or a
   /// touch. The screen carried over from before [since] is not.
   bool hasChanges({required DateTime since, required DateTime until});
+
+  /// The app left the foreground: nothing is on screen from now on. Told
+  /// before the segment on the way out is cut. True when what records it is
+  /// stamped at this very moment, by this call or just before it by the
+  /// source's own observer of the app's state: the segment's window then
+  /// ends after it.
+  bool appLeft();
 }
 
 /// What the replay controller needs from a screen recorder: the video

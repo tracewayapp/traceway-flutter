@@ -804,6 +804,8 @@ never answers.
 | Linux, Windows | Yes | Wireframe (no video encoder: video falls back to it) |
 | Web | No | No |
 
+**Desktop.** On Linux, macOS and Windows Flutter never reports an app as paused: what the SDK does when a phone app goes to the background (the metrics upload, the breadcrumb buffer saved to disk, the queue sent, the replay segment that ends with the app away) it does when the window is hidden or minimized.
+
 **Flutter web.** This SDK does not support Flutter web: it relies on dart:io (`HttpOverrides`, `Platform`, files on disk), which does not exist in a browser, and `TracewayHttpClient` is part of it. In a web build `Traceway.run` prints one line and runs the app without the SDK. For web apps, use the [`@tracewayapp/frontend`](https://docs.tracewayapp.com/client/js-sdk?sdk=js-generic) JS SDK, which captures errors and records `fetch` and `XMLHttpRequest` calls automatically; those are what Dart's HTTP clients use in a web build.
 
 Give the web build its own browser project (React, Svelte, Vue.js or jQuery in the framework picker) and use that project's token, not the Flutter project's.

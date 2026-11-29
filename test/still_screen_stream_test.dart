@@ -242,5 +242,27 @@ void main() {
     expect(away(segments().last), isTrue,
         reason: 'the session\'s last segment ends with the app away');
     expect(segments().where(away), hasLength(3));
+
+    // On a desktop a hidden window is the last the app hears, and the
+    // client, the older observer, hears it before the recorder does.
+    await comeBack();
+    await run(const Duration(seconds: 10));
+    final settled = segments().length;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    controller.onInactive();
+    controller.onPaused();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.runAsync(controller.drain);
+    expect(segments(), hasLength(settled + 1));
+    expect(away(segments().last), isTrue);
+    expect(recorder.bufferedFrameCount,
+        lessThanOrEqualTo(40)); // the away frame was added once
+    // Hidden for a minute: nothing more.
+    for (var i = 0; i < 6; i++) {
+      now = now.add(const Duration(seconds: 10));
+      await tester.pump(const Duration(seconds: 10));
+    }
+    await tester.runAsync(controller.drain);
+    expect(segments(), hasLength(settled + 1));
   });
 }

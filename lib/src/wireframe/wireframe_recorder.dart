@@ -387,12 +387,26 @@ class WireframeRecorder
   }
 
   /// Nothing is on screen from now on: the app went to the background or
-  /// the recorder stopped.
-  void _pushBlank() {
-    if (_frames.isEmpty || _frames.last.screen == null) return;
+  /// the recorder stopped. True when the away frame was added: none is
+  /// while one is the last.
+  bool _pushBlank() {
+    if (_frames.isEmpty || _frames.last.screen == null) return false;
     final last = _frames.last;
     _frames.add(WireframeFrame(null, last.size, _now(), href: last.href));
     if (_frames.length > _maxFrames) _frames.removeAt(0);
+    return true;
+  }
+
+  /// The client heard that the app left, before or after this recorder's
+  /// own observer did. True when the away frame is stamped now: added by
+  /// this call, or just before it by [didChangeAppLifecycleState].
+  @override
+  bool appLeft() {
+    if (!_running) return false;
+    if (_pushBlank()) return true;
+    return _frames.isNotEmpty &&
+        _frames.last.screen == null &&
+        !_frames.last.timestamp.isBefore(_now());
   }
 
   // ---- pointers -----------------------------------------------------------

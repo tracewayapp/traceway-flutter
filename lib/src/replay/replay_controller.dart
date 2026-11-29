@@ -225,14 +225,9 @@ class ReplayController {
     if (source == null || id == null || _mode != Mode.stream) return;
     if (timed && _encodings.isNotEmpty) return;
     final Object recorder = source;
-    var until = _now();
-    if (throughNow && recorder is ChangeSource) {
-      final next = until.add(const Duration(milliseconds: 1));
-      if (guardedOr('replay changes', false,
-          () => recorder.hasChanges(since: until, until: next))) {
-        until = next;
-      }
-    }
+    final until = throughNow
+        ? _now().add(const Duration(milliseconds: 1))
+        : _now();
     final since = _sessionCursor ??
         until.subtract(Duration(milliseconds: segmentMs));
     _sessionCursor = until;
@@ -366,14 +361,18 @@ class ReplayController {
     _cutSegment();
   }
 
-  /// The app went to the background and may be killed there: a streaming
-  /// session uploads what it has, ending with the app away. The recorder
-  /// stamped that when the app was hidden, often in the millisecond
-  /// [onInactive] cut its segment and this is called. A recorder that
-  /// records no such thing captured nothing since, and nothing is encoded.
+  /// The app went to the background and may be killed there (on a desktop:
+  /// its window is hidden): a streaming session uploads what it has, ending
+  /// with the app away. The recorder is told first, so the segment ends
+  /// with the away frame whichever of the two hears of the background
+  /// first. A recorder that records no such thing captured nothing since
+  /// [onInactive], and nothing is encoded.
   void onPaused() {
     _away = true;
-    _cutSegment(throughNow: true);
+    final Object? recorder = _source;
+    final left = recorder is ChangeSource &&
+        guardedOr('replay away', false, recorder.appLeft);
+    _cutSegment(throughNow: left);
   }
 
   /// The app is back: the clips that failed to encode while it was away are
