@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dartastic_opentelemetry/dartastic_opentelemetry.dart';
 import 'package:dartastic_opentelemetry/proto/opentelemetry_proto_dart.dart'
     as proto;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../core/ring_buffer.dart';
 import '../guarded.dart';
@@ -56,6 +58,15 @@ class BufferPersistence {
         : File('${dir.path}${Platform.pathSeparator}buffer.json');
   }
 
+  /// A saved buffer larger than this is read and decoded on a background
+  /// isolate: a full one is megabytes of JSON and base64, and the start of
+  /// the app does not wait for it on the UI isolate.
+  static const int inlineLoadMaxBytes = 64 * 1024;
+
+  /// Saved buffers decoded on a background isolate so far.
+  @visibleForTesting
+  static int backgroundLoads = 0;
+
   /// Reads what the last run saved for [sessionId], within [maxAgeMs] and
   /// [maxBytes]; anything else is dropped.
   Future<void> load(String? sessionId,
@@ -64,38 +75,24 @@ class BufferPersistence {
     if (file == null || sessionId == null) return;
     try {
       if (!await file.exists()) return;
-      final decoded = jsonDecode(await file.readAsString());
-      if (decoded is! Map ||
-          decoded['v'] != 1 ||
-          decoded['sessionId'] != sessionId ||
-          (decoded['d'] ?? '') != destination) {
-        return;
-      }
-      final resources = <Uint8List>[
-        if (decoded['resources'] is List)
-          for (final r in decoded['resources'] as List)
-            r is String ? base64Decode(r) : Uint8List(0),
-      ];
       final cutoff = DateTime.now().millisecondsSinceEpoch - maxAgeMs;
-      final entries = <RestoredEntry>[];
-      final raw = decoded['entries'];
-      if (raw is List) {
-        for (final item in raw) {
-          if (item is! Map) continue;
-          final t = item['t'], s = item['s'], k = item['k'], b = item['b'];
-          final r = item['r'];
-          if (t is! int || s is! String || b is! String) continue;
-          if ((k != 'logs' && k != 'traces') || t < cutoff) continue;
-          entries.add(RestoredEntry(
-              t,
-              s,
-              k as String,
-              base64Decode(b),
-              r is int && r >= 0 && r < resources.length
-                  ? resources[r]
-                  : null));
+      List<RestoredEntry>? entries;
+      var decoded = false;
+      if (await file.length() > inlineLoadMaxBytes) {
+        try {
+          entries = await _decodeInBackground(
+              file.path, sessionId, destination, cutoff);
+          decoded = true;
+          backgroundLoads++;
+        } catch (_) {
+          // No isolate to be had (a platform or a test without one): here.
         }
       }
+      if (!decoded) {
+        entries = _decode(
+            await file.readAsString(), sessionId, destination, cutoff);
+      }
+      if (entries == null) return;
       // The newest records win when the saved buffer is larger than the
       // current one may be.
       var bytes = 0;
@@ -112,6 +109,52 @@ class BufferPersistence {
     } finally {
       await clear(keepRestored: true);
     }
+  }
+
+  /// [_decode] of the file at [path], on another isolate. Static, so the
+  /// isolate is sent these values and nothing else.
+  static Future<List<RestoredEntry>?> _decodeInBackground(
+          String path, String sessionId, String destination, int cutoff) =>
+      Isolate.run(
+          () => _decode(
+              File(path).readAsStringSync(), sessionId, destination, cutoff),
+          debugName: 'traceway buffer load');
+
+  /// The records a saved buffer holds for [sessionId] and [destination],
+  /// no older than [cutoff]; null when it was saved for another session or
+  /// destination, or is not a buffer this version wrote.
+  static List<RestoredEntry>? _decode(
+      String text, String sessionId, String destination, int cutoff) {
+    final decoded = jsonDecode(text);
+    if (decoded is! Map ||
+        decoded['v'] != 1 ||
+        decoded['sessionId'] != sessionId ||
+        (decoded['d'] ?? '') != destination) {
+      return null;
+    }
+    final resources = <Uint8List>[
+      if (decoded['resources'] is List)
+        for (final r in decoded['resources'] as List)
+          r is String ? base64Decode(r) : Uint8List(0),
+    ];
+    final entries = <RestoredEntry>[];
+    final raw = decoded['entries'];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is! Map) continue;
+        final t = item['t'], s = item['s'], k = item['k'], b = item['b'];
+        final r = item['r'];
+        if (t is! int || s is! String || b is! String) continue;
+        if ((k != 'logs' && k != 'traces') || t < cutoff) continue;
+        entries.add(RestoredEntry(
+            t,
+            s,
+            k as String,
+            base64Decode(b),
+            r is int && r >= 0 && r < resources.length ? resources[r] : null));
+      }
+    }
+    return entries;
   }
 
   /// Writes the restored records still held and the buffer's [entries].

@@ -346,6 +346,57 @@ void main() {
       expect(restored.restored, isEmpty);
     });
 
+    test(
+        'a large saved buffer is read and decoded on a background isolate, '
+        'a small one where it is asked for', () async {
+      final dir = Directory.systemTemp.createTempSync('traceway_buffer');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final h = await startHarness();
+      for (var i = 0; i < 600; i++) {
+        h.client.recordLog('restored line $i ${'x' * 200}');
+        if (i % 100 == 99) await Future<void>.delayed(Duration.zero);
+      }
+      await Future<void>.delayed(Duration.zero);
+      await BufferPersistence(dir).save('session-a', h.client.bufferSnapshot);
+      final file = File('${dir.path}/buffer.json');
+      expect(file.lengthSync(),
+          greaterThan(BufferPersistence.inlineLoadMaxBytes));
+      final before = BufferPersistence.backgroundLoads;
+      final large = BufferPersistence(dir);
+      await large.load('session-a', maxAgeMs: 600000, maxBytes: 4 << 20);
+      expect(BufferPersistence.backgroundLoads, before + 1);
+      // The same records, in order, as bytes that still parse.
+      expect(large.restored, hasLength(600));
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final lines = [
+        for (final body in large.take(0, null, now, (_) => true)['logs']!)
+          for (final rl
+              in proto.ExportLogsServiceRequest.fromBuffer(body).resourceLogs)
+            for (final sl in rl.scopeLogs)
+              for (final record in sl.logRecords)
+                record.body.stringValue.split(' ')[2],
+      ];
+      expect(lines, [for (var i = 0; i < 600; i++) '$i']);
+      expect(file.existsSync(), isFalse);
+
+      // Another session's large buffer is dropped there too.
+      await BufferPersistence(dir).save('session-a', h.client.bufferSnapshot);
+      final other = BufferPersistence(dir);
+      await other.load('session-b', maxAgeMs: 600000, maxBytes: 4 << 20);
+      expect(other.restored, isEmpty);
+      expect(BufferPersistence.backgroundLoads, before + 2);
+
+      // A few records cost less here than an isolate.
+      final few = await startHarness();
+      few.client.recordLog('one line');
+      await Future<void>.delayed(Duration.zero);
+      await BufferPersistence(dir).save('session-a', few.client.bufferSnapshot);
+      final small = BufferPersistence(dir);
+      await small.load('session-a', maxAgeMs: 600000, maxBytes: 4 << 20);
+      expect(small.restored, hasLength(1));
+      expect(BufferPersistence.backgroundLoads, before + 2);
+    });
+
     test('buffer.persist false keeps nothing on disk', () async {
       final dir = Directory.systemTemp.createTempSync('traceway_buffer');
       addTearDown(() => dir.deleteSync(recursive: true));
