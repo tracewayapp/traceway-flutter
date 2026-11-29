@@ -17,15 +17,30 @@ relaunch=()
 [ "${FM_RELAUNCH:-0}" != "0" ] && relaunch=(--expire-and-relaunch "$FM_RELAUNCH")
 evidence=()
 [ "${FM_EVIDENCE:-false}" = "true" ] && evidence=(--evidence "${relaunch[@]}")
+fps=()
+[ -n "${FM_FPS:-}" ] && fps=(--fps "$FM_FPS")
 status=0
 case "$FM_MODE" in
   smoke)
-    python3 $H run --results "$RESULTS" --capture --scenario S6 --variant stream-img --evidence "${relaunch[@]}" || status=1
-    python3 $H block --results "$RESULTS" --capture --scenario S1 --variants off,off2 --block 1 --seed "$FM_SEED" || status=1
+    python3 $H run --results "$RESULTS" --capture --scenario S6 --variant stream-img --evidence "${relaunch[@]}" "${fps[@]}" || status=1
+    python3 $H block --results "$RESULTS" --capture --scenario S1 --variants off,off2 --block 1 --seed "$FM_SEED" "${fps[@]}" || status=1
     ;;
   plan)
     python3 $H plan --results "$RESULTS" --capture --scenarios "$FM_SCENARIOS" --variants "$FM_VARIANTS" \
-      --repetitions "$FM_REPETITIONS" --seed "$FM_SEED" --warmup "${evidence[@]}" || status=1
+      --repetitions "$FM_REPETITIONS" --seed "$FM_SEED" --warmup "${evidence[@]}" "${fps[@]}" || status=1
+    ;;
+  quick)
+    # The quick benchmark: one run of each variant, in the order given, all
+    # in block 1 so they pair, without a warm-up.
+    IFS=, read -ra scenarios <<< "$FM_SCENARIOS"
+    IFS=, read -ra variants <<< "$FM_VARIANTS"
+    order=0
+    for variant in "${variants[@]}"; do
+      python3 $H run --results "$RESULTS" --capture --scenario "${scenarios[0]}" --variant "$variant" \
+        --block 1 --order "$order" "${fps[@]}" || status=1
+      order=$((order + 1))
+      sleep 3
+    done
     ;;
 esac
 adb logcat -d > "$RESULTS/../logcat.txt" 2>&1 || true

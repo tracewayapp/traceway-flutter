@@ -47,6 +47,8 @@ class TracewayNavigatorObserver extends NavigatorObserver {
       guarded('navigation', () {
         final client = TracewayClient.instance;
         if (client == null) return;
+        // The replay shows the new screen soon, recorded or not.
+        if (action != 'remove') client.routeChanged();
         if (!client.options.captureNavigation) return;
         final at = DateTime.now();
         final fromPath =

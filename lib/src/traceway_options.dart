@@ -69,11 +69,16 @@ class TracewayOptions {
 
   final double capturePixelRatio;
 
-  /// Size of the screen-recording ring buffer in frames. With the default 15
-  /// fps this is about 10 seconds of video; it is the upper bound of every
+  /// Size of the screen-recording ring buffer in frames. At the default 5
+  /// fps this is about 30 seconds of video; it is the upper bound of every
   /// clip and cannot be raised remotely. A wireframe takes a frame only when
   /// the screen changed, so its buffer covers at least as long.
   final int maxBufferFrames;
+
+  /// Screen captures a second at most, 1 to 5 (the default): a higher value
+  /// is taken as 5, with one line in the debug log, and 0 or less as the
+  /// default. A wireframe is captured only when the screen changed, and less
+  /// often while its captures fall behind.
   final int fps;
 
   /// Keep SDK state (instance id, last remote config, session) and telemetry
@@ -238,7 +243,7 @@ class TracewayOptions {
     this.attributes = const {},
     this.capturePixelRatio = 0.75,
     this.maxBufferFrames = 150,
-    this.fps = 15,
+    this.fps = 5,
     this.persistToDisk = true,
     this.captureLogs = true,
     this.captureNetwork = true,
@@ -260,5 +265,5 @@ class TracewayOptions {
     this.reportHangsInDebug = false,
     this.captureAppHangs = true,
     this.appHangThresholdMs = 2000,
-  }) : assert(fps >= 1 && fps < 60, 'fps must be >= 1 and < 60');
+  });
 }

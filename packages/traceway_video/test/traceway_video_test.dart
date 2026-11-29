@@ -90,7 +90,8 @@ void main() {
     await tester.pump();
     final recorder = client.screenRecorder;
     expect(recorder, isA<ScreenRecorder>());
-    expect((recorder as ScreenRecorder).fps, 10);
+    // At most 5 captures a second: the app's 10 is taken as 5.
+    expect((recorder as ScreenRecorder).fps, 5);
     expect(recorder.maskAllInputs, isTrue);
     client.control.applyRemote({
       'replay': {'maskAllInputs': false}

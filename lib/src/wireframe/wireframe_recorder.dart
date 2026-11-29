@@ -5,48 +5,74 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import '../guarded.dart';
-import '../replay/json_size.dart';
 import '../replay/replay_source.dart';
 import '../traceway_image_policy.dart';
-import 'segment_images.dart';
-import 'vnode.dart';
+import 'capture_pacer.dart';
 import 'wireframe_capture.dart';
+import 'wireframe_clip.dart';
 import 'wireframe_css.dart';
-import 'wireframe_diff.dart';
 import 'wireframe_glyphs.dart';
 import 'wireframe_images.dart';
 import 'wireframe_roots.dart';
+
+export 'wireframe_clip.dart' show WireframePointer, WireframePointerKind;
 
 /// Records the screen as a wireframe in rrweb's format instead of as
 /// video: the app's widget tree becomes an HTML document, and what changes
 /// from frame to frame becomes rrweb mutations. The dashboard replays it
 /// with the same player as a browser session.
 ///
-/// The screen is captured after frames the app draws, at most [fps] times a
-/// second, and not at all while nothing changes on screen. Frames share the
-/// nodes that did not change, so the ring of the last [maxFrames] frames
-/// stays small. A clip is assembled when it is asked for: a full snapshot
-/// of the screen as it was when the clip starts, then the mutations and
-/// touches up to its end, so every clip and segment plays on its own.
-class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
+/// Frames the app draws, touches, a scroll that ends and pictures that
+/// become ready only mark the screen dirty; a [CapturePacer] reads it at
+/// most [fps] times a second (5 at most), drops ticks and lowers the rate
+/// when the reads fall behind or use their share of the UI isolate, and
+/// reports what it did ([captureAttributes]). A read walks the tree into
+/// an immutable frame on the UI isolate. Frames share the nodes that did
+/// not change, so the ring of the last [maxFrames] frames stays small. A
+/// clip is assembled when it is asked for, on a background isolate unless
+/// it is small: a full snapshot of the screen as it was when the clip
+/// starts, then the mutations and touches up to its end, so every clip and
+/// segment plays on its own.
+class WireframeRecorder
+    with WidgetsBindingObserver
+    implements ReplaySource, CaptureStatsSource {
   WireframeRecorder({
     required this.rootKey,
     required int maxFrames,
-    this.fps = 15,
+    int fps = CapturePacer.maxFps,
     this.debug = false,
     this.screenName,
     DateTime Function()? now,
-  })  : _roots = WireframeRoots(rootKey),
+  })  : fps = CapturePacer.clampFps(fps),
+        _roots = WireframeRoots(rootKey),
         _maxFrames = maxFrames < 2 ? 2 : maxFrames,
         _now = now ?? DateTime.now {
+    if (fps > CapturePacer.maxFps) {
+      debugOnce(
+          'wireframe fps',
+          () => 'Traceway: fps $fps is more than the wireframe captures: '
+              'it records at most ${CapturePacer.maxFps} times a second');
+    }
+    _pacer = CapturePacer(
+      fps: this.fps,
+      read: _read,
+      nowMs: () => _now().millisecondsSinceEpoch,
+      schedule: (delayMs, callback) {
+        final timer = Timer(Duration(milliseconds: delayMs),
+            () => guarded('wireframe capture', callback));
+        return timer.cancel;
+      },
+    );
     // An icon's or an image's picture that becomes ready changes the
     // screen.
-    _capture.glyphs = _glyphs..onReady = () => _schedule(immediately: true);
+    _capture.glyphs = _glyphs..onReady = markDirty;
     _capture
       ..images = _images
       ..imagePolicy = TracewayImagePolicy.wifi;
-    _images.onReady = () => _schedule(immediately: true);
+    _images.onReady = markDirty;
   }
+
+  late final CapturePacer _pacer;
 
   final WireframeGlyphs _glyphs = WireframeGlyphs();
   final WireframeImages _images = WireframeImages();
@@ -54,6 +80,8 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
   /// The key of the widget whose subtree is recorded.
   final GlobalKey rootKey;
   final WireframeRoots _roots;
+
+  /// Captures a second at most: 1 to 5.
   final int fps;
   final bool debug;
 
@@ -67,24 +95,12 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
   static const int _maxPointers = 4000;
   static const int _moveIntervalMs = 50;
 
-  /// rrweb sends the positions a pointer moved through together, in one
-  /// event about every 500 ms (its `mousemoveCallback`), not one event per
-  /// position: the per-session budget counts events.
-  static const int _moveBatchMs = 500;
-
-  late final int _intervalMs = 1000 ~/ (fps < 1 ? 1 : fps);
   bool _running = false;
   bool _paused = false;
   bool _armed = false;
-  Timer? _timer;
-  int _lastCaptureMs = 0;
 
   /// The last widget error logged, so it is logged once.
   String? _lastErrorMessage;
-
-  /// Time spent walking the tree, for the debug log.
-  final Stopwatch _captureTime = Stopwatch();
-  int _captures = 0;
   final Map<int, int> _lastMoveMs = {};
 
   /// Masks what is typed into text fields, as rrweb's `maskAllInputs`
@@ -97,11 +113,9 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
     _capture.reset();
     if (value) {
       // The frames held show what was typed: none of them may go up now.
-      // The screen is captured again at once, masked.
+      // The screen is captured again, masked, as soon as the rate allows.
       _frames.clear();
-      _timer?.cancel();
-      _timer = null;
-      _schedule(immediately: true);
+      _captureSoon();
     }
   }
 
@@ -118,11 +132,9 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
     if (value == previous) return;
     _capture.imagePolicy = value;
     _capture.reset();
-    _timer?.cancel();
-    _timer = null;
     // The frames held show the images: none of them may go up now.
     if (value.index < previous.index) _frames.clear();
-    _schedule(immediately: true);
+    _captureSoon();
   }
 
   /// Whether images are drawn at all (the policy is not `off`).
@@ -138,7 +150,85 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
   /// Whether nothing is left to do for the screen as it is: no capture is
   /// due and no glyph or image picture is being made. The wireframe suite
   /// waits for it before a checkpoint.
-  bool get isSettled => _timer == null && !_images.busy && !_glyphs.busy;
+  bool get isSettled => _pacer.settled && !_images.busy && !_glyphs.busy;
+
+  /// The screen may have changed: it is read at the pacer's next tick.
+  void markDirty() {
+    if (_running && !_paused) _pacer.markDirty();
+  }
+
+  void _captureSoon() {
+    if (_running && !_paused) _pacer.markSettled();
+  }
+
+  /// The screen came to rest (a scroll ended): captured once as soon as
+  /// the rate and the time bank allow, whatever the backoff.
+  void markSettled() => _captureSoon();
+
+  bool _routeSettleDue = false;
+
+  /// A route was pushed, popped or replaced: the screen is dirty now, and
+  /// once the next frame has built the new route it is captured as a settle
+  /// capture, as soon as 200 ms since the last capture and the time bank
+  /// allow, whatever the backoff.
+  void routeChanged() {
+    if (!_running || _paused) return;
+    markDirty();
+    if (_routeSettleDue) return;
+    _routeSettleDue = true;
+    final binding = SchedulerBinding.instance;
+    binding.addPostFrameCallback((_) {
+      _routeSettleDue = false;
+      guarded('wireframe route', _captureSoon);
+    });
+    binding.ensureVisualUpdate();
+  }
+
+  /// The text field being typed into, and its text after the last frame:
+  /// a change between two frames is a keystroke.
+  EditableTextState? _typingField;
+  String? _typedText;
+  int _keystrokes = 0;
+
+  /// Text changes seen in the focused field, for tests.
+  @visibleForTesting
+  int get keystrokes => _keystrokes;
+
+  void _checkTyping() {
+    final context = FocusManager.instance.primaryFocus?.context;
+    EditableTextState? field;
+    if (context != null && context.mounted) {
+      field = context is StatefulElement && context.state is EditableTextState
+          ? context.state as EditableTextState
+          : context.findAncestorStateOfType<EditableTextState>();
+    }
+    if (field == null || !field.mounted) {
+      _typingField = null;
+      _typedText = null;
+      return;
+    }
+    final text = field.textEditingValue.text;
+    if (identical(field, _typingField) && text != _typedText) {
+      _keystrokes++;
+      if (_running && !_paused) _pacer.markTyped();
+    }
+    _typingField = field;
+    _typedText = text;
+  }
+
+  @override
+  Map<String, Object> get captureAttributes => _pacer.stats.toAttributes();
+
+  @override
+  void resetCaptureStats() => _pacer.stats.reset();
+
+  /// The pacer's interval now, for tests.
+  @visibleForTesting
+  int get captureIntervalMs => _pacer.intervalMs;
+
+  /// The pacer, for tests that put it in a backoff.
+  @visibleForTesting
+  CapturePacer get pacer => _pacer;
 
   /// Number of distinct screens held; never more than the ring's capacity.
   @visibleForTesting
@@ -158,7 +248,8 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
     WidgetsBinding.instance.addObserver(this);
     _paused = _away(WidgetsBinding.instance.lifecycleState);
     _arm();
-    _schedule(immediately: true);
+    if (!_paused) _pacer.start();
+    markDirty();
     if (debug) {
       print('Traceway: wireframe recorder started (up to ${fps}fps)');
     }
@@ -168,8 +259,7 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
   void stop() {
     if (!_running) return;
     _running = false;
-    _timer?.cancel();
-    _timer = null;
+    _pacer.stop();
     WidgetsBinding.instance.removeObserver(this);
     _pushBlank();
   }
@@ -196,48 +286,42 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
         if (paused == _paused) return;
         _paused = paused;
         if (paused) {
-          _timer?.cancel();
-          _timer = null;
+          _pacer.stop();
           _pushBlank();
         } else {
-          _schedule(immediately: true);
+          _pacer.start();
+          markDirty();
         }
       });
 
   // ---- capturing ----------------------------------------------------------
 
-  /// Runs after every frame the app draws while recording.
+  /// After every frame the app draws while recording, the screen is dirty:
+  /// a flag, nothing more. The read itself runs from the pacer's timer,
+  /// after the frame, never inside it.
   void _arm() {
     if (_armed || !_running) return;
     _armed = true;
     SchedulerBinding.instance.addPostFrameCallback((_) {
       _armed = false;
       if (!_running) return;
-      guarded('wireframe schedule', _schedule);
+      guarded('wireframe schedule', markDirty);
+      guarded('wireframe typing', _checkTyping);
       _arm();
     });
   }
 
-  void _schedule({bool immediately = false}) {
-    if (_timer != null || !_running || _paused) return;
-    final now = _now().millisecondsSinceEpoch;
-    final wait = immediately ? 0 : _lastCaptureMs + _intervalMs - now;
-    _timer = Timer(Duration(milliseconds: wait < 0 ? 0 : wait),
-        () => guarded('wireframe capture', _captureNow));
-  }
-
-  void _captureNow() {
-    _timer = null;
-    if (!_running || _paused) return;
+  /// One read of the tree into an immutable frame, on the UI isolate; how
+  /// long it took, in microseconds.
+  int _read() {
+    if (!_running || _paused) return 0;
     final root = _roots.root;
-    if (root == null) return;
+    if (root == null) return 0;
     final now = _now();
-    _lastCaptureMs = now.millisecondsSinceEpoch;
+    final watch = Stopwatch()..start();
     try {
-      _captureTime.start();
       final frame = _capture.capture(root, now, href: screenName?.call());
-      _captureTime.stop();
-      _captures++;
+      watch.stop();
       if (frame != null) _push(frame);
       final error = _capture.lastError;
       if (error != null) {
@@ -249,11 +333,12 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
         _lastErrorMessage = message;
       }
     } catch (e) {
-      _captureTime.stop();
+      watch.stop();
       // A widget the walk does not expect costs this frame, never the app.
       _capture.reset();
       if (debug) print('Traceway: wireframe capture error: $e');
     }
+    return watch.elapsedMicroseconds;
   }
 
   @visibleForTesting
@@ -318,6 +403,8 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
 
   void _addPointer(WireframePointer pointer) {
     if (!_running || _paused) return;
+    // A touch changes what the screen shows.
+    markDirty();
     _pointers.add(pointer);
     if (_pointers.length > _maxPointers) {
       _pointers.removeRange(0, _pointers.length - _maxPointers);
@@ -364,112 +451,68 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
       if (index < 0) return null;
       start = frames[index].timestamp;
     }
-
-    final screenEvents = <Map<String, Object?>>[];
-    void meta(WireframeFrame frame, DateTime at) => screenEvents.add({
-          'type': 4,
-          'data': {
-            'href': frame.href ?? '/',
-            'width': frame.size.width.round(),
-            'height': frame.size.height.round(),
-          },
-          'timestamp': at.millisecondsSinceEpoch,
-        });
-    void snapshot(WireframeFrame frame, DateTime at) {
-      meta(frame, at);
-      screenEvents.add({
-        'type': 2,
-        'data': {
-          'node': serializeDocument(frame.screen ?? _awayScreen(frame.size)),
-          'initialOffset': const {'left': 0, 'top': 0},
-        },
-        'timestamp': at.millisecondsSinceEpoch,
-      });
+    var last = index;
+    while (last + 1 < frames.length &&
+        frames[last + 1].timestamp.isBefore(end)) {
+      last++;
     }
-
-    var previous = frames[index];
-    snapshot(previous, start);
-    for (var i = index + 1; i < frames.length; i++) {
-      final frame = frames[i];
-      if (!frame.timestamp.isBefore(end)) break;
-      final before = previous.screen, after = frame.screen;
-      // A Meta event only ever comes with a full snapshot: rrweb's player
-      // seeks from the last Meta before the time it seeks to and takes the
-      // snapshot after it as the screen, so a Meta alone (to change the
-      // address on a route change) would drop the screen the next mutations
-      // apply to. Another route is a mutation; the address stays the clip's
-      // first, which is the one the dashboard shows.
-      if (before == null || after == null || previous.size != frame.size) {
-        snapshot(frame, frame.timestamp);
-      } else {
-        final mutation = diffScreens(before, after);
-        if (mutation != null) {
-          screenEvents.add({
-            'type': 3,
-            'data': mutation,
-            'timestamp': frame.timestamp.millisecondsSinceEpoch,
-          });
-        }
+    final input = WireframeClipInput(
+      frames: frames.sublist(index, last + 1),
+      pointers: [
+        for (final p in _pointers)
+          if (!p.timestamp.isBefore(start) && p.timestamp.isBefore(end)) p,
+      ],
+      start: start,
+      end: end,
+      fontStack: wireframeFontStack(defaultTargetPlatform),
+    );
+    final built = Stopwatch()..start();
+    var background = input.frames.length > inlineClipFrames;
+    WireframeClip clip;
+    if (background) {
+      try {
+        // The diff, the serialisation and the measuring of a clip with
+        // several screens run on another isolate, not between frames.
+        clip = await assembleWireframeClipInBackground(input);
+      } catch (_) {
+        background = false;
+        clip = assembleWireframeClip(input);
       }
-      previous = frame;
+    } else {
+      // A few screens cost less to assemble than an isolate to start.
+      clip = assembleWireframeClip(input);
     }
-
-    limitWireframeSegmentImages(screenEvents);
-    final pointerEvents = <Map<String, Object?>>[];
-    final moves = <WireframePointer>[];
-    void flushMoves() {
-      if (moves.isEmpty) return;
-      pointerEvents.add(_moveEvent(moves));
-      moves.clear();
-    }
-
-    for (final p in _pointers) {
-      if (p.timestamp.isBefore(start) || !p.timestamp.isBefore(end)) continue;
-      if (p.kind != WireframePointerKind.move) {
-        // A press or release stays between the moves before and after it.
-        flushMoves();
-        pointerEvents.addAll(_pointerEvents(p));
-        continue;
-      }
-      if (moves.isNotEmpty &&
-          (moves.first.touch != p.touch ||
-              p.timestamp.difference(moves.first.timestamp).inMilliseconds >
-                  _moveBatchMs)) {
-        flushMoves();
-      }
-      moves.add(p);
-    }
-    flushMoves();
-    final events = _merge(screenEvents, pointerEvents);
-    final endMs = end.millisecondsSinceEpoch;
-    if ((events.last['timestamp'] as int) < endMs) {
-      // The screen stayed as it was until the clip ends: the replay's
-      // timeline runs to then.
-      events.add({
-        'type': 5,
-        'data': {'tag': 'traceway.end', 'payload': const {}},
-        'timestamp': endMs,
-      });
-    }
-    // Measured, not encoded: a clip with pictures carries their base64,
-    // and the upload encodes it once, off the UI isolate.
-    final bytes = approxJsonLength(events);
+    built.stop();
+    _lastClipIsolate = clip.isolate;
     if (debug) {
-      final average = _captures == 0
-          ? 0
-          : _captureTime.elapsedMicroseconds / _captures / 1000;
-      print('Traceway: wireframe clip of ${events.length} events, '
-          '${bytes ~/ 1024}KB, ${(endMs - start.millisecondsSinceEpoch) / 1000}s '
-          '(${average.toStringAsFixed(2)} ms per capture over $_captures)');
+      final stats = _pacer.stats;
+      print('Traceway: wireframe clip of ${clip.events.length} events, '
+          '${clip.bytes ~/ 1024}KB, '
+          '${(end.millisecondsSinceEpoch - start.millisecondsSinceEpoch) / 1000}s, '
+          'built in ${built.elapsedMilliseconds} ms '
+          '${background ? 'on a background isolate' : 'inline'} '
+          '(per capture: UI ${stats.meanReadMs.toStringAsFixed(2)} ms, '
+          'total ${stats.meanTotalMs.toStringAsFixed(2)} ms, over '
+          '${stats.captures}; ${stats.medianRate ?? '-'}/s, '
+          '${stats.dropped} dropped, interval ${_pacer.intervalMs} ms)');
     }
     return SessionRecordingPayload(
       clipId: clipId,
-      events: events,
+      events: clip.events,
       startedAt: start,
       endedAt: end,
-      approxBytes: bytes,
+      approxBytes: clip.bytes,
     );
   }
+
+  /// A clip of more frames than this is assembled on a background isolate.
+  static const int inlineClipFrames = 8;
+
+  String? _lastClipIsolate;
+
+  /// The debug name of the isolate that assembled the last clip.
+  @visibleForTesting
+  String? get lastClipIsolate => _lastClipIsolate;
 
   /// The index of the frame showing at [at]: the last one taken at or
   /// before it, or -1.
@@ -479,112 +522,4 @@ class WireframeRecorder with WidgetsBindingObserver implements ReplaySource {
     }
     return -1;
   }
-
-  static List<Map<String, Object?>> _merge(
-      List<Map<String, Object?>> a, List<Map<String, Object?>> b) {
-    final out = <Map<String, Object?>>[];
-    var i = 0, j = 0;
-    while (i < a.length || j < b.length) {
-      if (j >= b.length ||
-          (i < a.length && (a[i]['timestamp'] as int) <= (b[j]['timestamp'] as int))) {
-        out.add(a[i++]);
-      } else {
-        out.add(b[j++]);
-      }
-    }
-    return out;
-  }
-
-  static List<Map<String, Object?>> _pointerEvents(WireframePointer p) {
-    final ms = p.timestamp.millisecondsSinceEpoch;
-    final x = p.position.dx.round(), y = p.position.dy.round();
-    Map<String, Object?> interaction(int type) => {
-          'type': 3,
-          'data': {
-            'source': 2,
-            'type': type,
-            'id': screenNodeId,
-            'x': x,
-            'y': y,
-            'pointerType': p.touch ? 2 : 0,
-          },
-          'timestamp': ms,
-        };
-    switch (p.kind) {
-      case WireframePointerKind.down:
-        return [interaction(p.touch ? 7 : 1)];
-      case WireframePointerKind.move:
-        return [_moveEvent([p])];
-      case WireframePointerKind.up:
-        return [interaction(p.touch ? 9 : 0)];
-      case WireframePointerKind.tap:
-        return [interaction(p.touch ? 9 : 0), interaction(2)];
-      case WireframePointerKind.cancel:
-        return [interaction(p.touch ? 10 : 0)];
-    }
-  }
-
-  /// One rrweb MouseMove or TouchMove event for [moves], all of one kind,
-  /// as rrweb records it: stamped when the last position was reached, each
-  /// position with its time before then as a negative `timeOffset`. The
-  /// replayer moves the pointer to each at the event's time plus its offset.
-  static Map<String, Object?> _moveEvent(List<WireframePointer> moves) {
-    final ms = moves.last.timestamp.millisecondsSinceEpoch;
-    return {
-      'type': 3,
-      'data': {
-        'source': moves.first.touch ? 6 : 1,
-        'positions': [
-          for (final p in moves)
-            {
-              'x': p.position.dx.round(),
-              'y': p.position.dy.round(),
-              'id': screenNodeId,
-              'timeOffset': p.timestamp.millisecondsSinceEpoch - ms,
-            },
-        ],
-      },
-      'timestamp': ms,
-    };
-  }
-
-  /// What the replay shows while the app is in the background.
-  static VNode _awayScreen(Size size) => VNode.element(
-        screenNodeId,
-        'div',
-        {
-          'id': 'tw',
-          'style': 'width:${size.width.round()}px;height:${size.height.round()}px;'
-              'font-family:${wireframeFontStack(defaultTargetPlatform)};'
-              'background:#1e1e1e',
-        },
-        [
-          VNode.element(
-            awayScreenTextBoxId,
-            'div',
-            const {
-              'style': 'left:0;top:45%;width:100%;text-align:center;'
-                  'color:#9e9e9e;font-size:14px',
-            },
-            [VNode.text(awayScreenTextId, 'App in the background')],
-          ),
-        ],
-      );
-}
-
-/// What a pointer did. A tap is an up that the `Traceway` widget saw
-/// within the touch slop and before the long-press timeout; it also
-/// becomes rrweb's Click.
-enum WireframePointerKind { down, move, up, tap, cancel }
-
-/// One entry of the recorder's pointer log, in logical pixels of the
-/// screen. Moves are already throttled to one per 50 ms per pointer.
-class WireframePointer {
-  WireframePointer(this.kind, this.position, this.timestamp, this.touch);
-  final WireframePointerKind kind;
-  final Offset position;
-  final DateTime timestamp;
-
-  /// A finger or stylus (rrweb touch events) rather than a mouse.
-  final bool touch;
 }

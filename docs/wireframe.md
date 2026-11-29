@@ -4,7 +4,31 @@ How the Flutter SDK records a session as a wireframe (`TracewayScreenCaptureMode
 
 ## Overview
 
-A wireframe records what the app paints, not its pixels. After a frame the app drew, at most `fps` times a second and not at all while nothing changes, the recorder walks the elements under the `Traceway` widget and turns every render object that draws something into an absolutely positioned HTML element. Consecutive frames share every node that did not change. A clip is assembled when it is asked for: a full snapshot of the screen at the clip's start, then the mutations, pointer events and a closing custom event up to its end. The dashboard replays it with rrweb, like a browser session.
+A wireframe records what the app paints, not its pixels. A frame the app drew, a touch, a scroll that ends or a picture that becomes ready only marks the screen dirty. At most `fps` times a second (5 at most, the default) and not at all while the screen is clean, the recorder walks the elements under the `Traceway` widget and turns every render object that draws something into an absolutely positioned HTML element. Consecutive frames share every node that did not change. A clip is assembled when it is asked for: a full snapshot of the screen at the clip's start, then the mutations, pointer events and a closing custom event up to its end. The dashboard replays it with rrweb, like a browser session.
+
+**Pacing.** `CapturePacer` (`lib/src/wireframe/capture_pacer.dart`) decides when the tree is read:
+
+- at least 200 ms between the starts of two captures (1000 / `fps`), and only while the screen is dirty;
+- the read runs from a timer, after the frame, never inside one, and always reads the screen as it is then;
+- a tick that comes while the previous capture is still being processed is dropped, never queued;
+- the reads may use at most 100 ms of the UI isolate in any rolling second; ticks are dropped while that is spent;
+- the bank and the processing drive the backoff: a dropped tick, or a capture longer than the interval, doubles the
+  interval, down to one capture a second. One heavy capture (the first of a new route) is one step, however many
+  ticks its cost holds back; the doubling compounds only while further ticks in a row find the previous capture
+  still processing, or while the next captures are heavy too. A read over 8 ms is one step down from the full rate,
+  no more (and none once the last three reads fit the bank at the full rate); three captures in a row whose reads
+  fit the bank at the faster rate halve the interval again;
+- settle captures: when a scroll comes to rest, a route is pushed, popped or replaced (through
+  `Traceway.navigatorObserver` or `Traceway.recordNavigation`; the capture comes after the new route's first frame),
+  or typing pauses (300 ms after the last change to the focused text field), one capture as soon as 200 ms since
+  the last one and the bank allow, whatever the backoff.
+
+The read is one walk of the tree into immutable `VNode`s on the UI isolate. The diff against the previous frame, the
+serialisation, the picture limit and the size of a clip of more than 8 frames run on a background isolate; pictures
+are rasterised on the raster thread and encoded on another isolate. Session events carry what the pacer did:
+`traceway.replay.capture_rate` (the median captures a second while capturing), `traceway.replay.captures`,
+`traceway.replay.dropped_captures`, and `traceway.replay.capture_ui_ms` and `traceway.replay.capture_total_ms` (the
+mean time per capture on the UI isolate and in all).
 
 Video replay (`ScreenRecorder` of the `traceway_video` add-on, Flutter only) shares everything after the recorder: `ReplaySource` is the interface both recorders implement (the add-on's through `TracewayVideoRecorder`, `package:traceway/video.dart`), and `ReplayController` cuts clips and segments from either.
 
@@ -147,7 +171,7 @@ The `Traceway` widget feeds the recorder every pointer down, move, up and cancel
 
 The recorder keeps a ring of `maxBufferFrames` frames (default 150, at least 2); a frame is pushed only when the screen changed, and a blank one when the app leaves the foreground or the recorder stops. `captureRecording(clipId, since, until)` starts with the frame showing at `since` (Meta + FullSnapshot at `since`), then for each later frame a mutation, or a new Meta + FullSnapshot when the screen goes blank or comes back or the window size changed (a Meta never comes alone: route changes are mutations, and `href` stays the clip's first). Pointer events in the window are merged by time, and `traceway.end` marks the clip's end when the last event is earlier. Every clip and segment plays on its own.
 
-`ReplayController` decides when clips are cut: `buffer` (the default) keeps the ring and uploads a clip for an exception (30 s lookback, capped by the ring) or a capture's lookback; `stream` (a capture or trigger with replay, a rule, `recordAllSessions`) uploads consecutive segments of `maxBufferFrames / fps × 0.8` (8 s by default, 0.2–10 s) that start where the last ended. `RecordingsTransport` posts them gzipped as JSON to `/api/recordings`, retrying after 5, 30 and 120 s.
+`ReplayController` decides when clips are cut: `buffer` (the default) keeps the ring and uploads a clip for an exception (30 s lookback, capped by the ring) or a capture's lookback; `stream` (a capture or trigger with replay, a rule, `recordAllSessions`) uploads consecutive segments of `maxBufferFrames / fps × 0.8` (10 s by default, 0.2–10 s) that start where the last ended. `RecordingsTransport` posts them gzipped as JSON to `/api/recordings`, retrying after 5, 30 and 120 s.
 
 ## Limits
 

@@ -49,6 +49,7 @@ import 'traceway_interaction.dart';
 import 'traceway_log_level.dart';
 import 'traceway_options.dart';
 import 'traceway_screen_capture_mode.dart';
+import 'wireframe/capture_pacer.dart';
 import 'wireframe/wireframe_images.dart';
 import 'wireframe/wireframe_recorder.dart';
 
@@ -197,7 +198,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     );
     // A streamed segment must leave before the frame ring buffer wraps.
     final ringMs =
-        max(1, _options.maxBufferFrames) * 1000 ~/ _options.fps.clamp(1, 59);
+        max(1, _options.maxBufferFrames) *
+            1000 ~/
+            CapturePacer.clampFps(_options.fps);
     _replay = ReplayController(
       transport: _recordings,
       sessionId: () => _sessions?.currentId,
@@ -1652,6 +1655,15 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   void recordNavigationEvent(NavigationEvent event) =>
       guarded('navigation', () => _recordNavigationEvent(event));
 
+  /// A route was pushed, popped or replaced (whether or not navigation is
+  /// recorded): the wireframe recorder captures the new screen once it has
+  /// built, whatever its backoff.
+  void routeChanged() => guarded('replay route', () {
+        if (_replay.source case final WireframeRecorder recorder) {
+          recorder.routeChanged();
+        }
+      });
+
   void _recordNavigationEvent(NavigationEvent event) {
     _sessions?.markActivity();
     // A removal takes a route out of the stack without the user arriving
@@ -2328,7 +2340,17 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
         'traceway.context.evicted': _buffer.evictedCount,
         'traceway.error.suppressed_total': _suppressedTotal,
         'traceway.replay.images': replayImagePolicy.name,
+        ..._captureAttributes(),
       };
+
+  /// How the wireframe was paced this session: the effective rate, the
+  /// dropped ticks, the time per capture on the UI isolate and in all.
+  Map<String, Object> _captureAttributes() {
+    if (_replay.source case final CaptureStatsSource stats) {
+      return guardedOr('capture stats', const {}, () => stats.captureAttributes);
+    }
+    return const {};
+  }
 
   /// What replay may show of the app's images now: the `replay.images`
   /// setting under [TracewayOptions.replayImages], and `off` when the
@@ -2375,6 +2397,11 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       _persisted?.restored.clear();
     }
     _triggers.resetSession();
+    if (!resumed) {
+      if (_replay.source case final CaptureStatsSource stats) {
+        guarded('capture stats', stats.resetCaptureStats);
+      }
+    }
     _healthDelayMs = _firstHealthDelayMs;
     _healthReported = false;
     final limits = _store.get('triggerLimits');

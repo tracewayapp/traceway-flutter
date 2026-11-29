@@ -65,7 +65,7 @@ The encoder plugin is CocoaPods only: an app built with Swift Package Manager al
 ## What it records
 
 1. The `Traceway` widget wraps the app in a `RepaintBoundary`.
-2. Frames are captured at `fps` (15) into a ring of `maxBufferFrames` frames (150, about 10 seconds), scaled by
+2. Frames are captured at `fps` (5, at most 5) into a ring of `maxBufferFrames` frames (150, about 30 seconds), scaled by
    `capturePixelRatio` (0.75).
 3. A clip (an exception's, or a segment while a capture streams) encodes the frames it covers to MP4, each frame held
    for as long as it was on screen.

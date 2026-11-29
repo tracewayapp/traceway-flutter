@@ -124,7 +124,8 @@ void main() {
     await tester.pump();
     final recorder = backend.made.single;
     expect(client.screenRecorder, same(recorder));
-    expect(recorder.config.fps, 12);
+    // At most 5 captures a second: 12 is taken as 5.
+    expect(recorder.config.fps, 5);
     expect(recorder.config.maxFrames, 60);
     expect(recorder.config.pixelRatio, 0.5);
     expect(recorder.config.debug, isTrue);

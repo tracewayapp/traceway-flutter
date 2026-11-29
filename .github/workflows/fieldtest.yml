@@ -16,9 +16,9 @@ on:
         options: [both, android, linux]
         default: both
       mode:
-        description: 'build: APKs only; smoke: S6 stream-img with evidence and one S1 block of off and off2; plan: blocks of the scenarios below'
+        description: 'build: APKs only; smoke: S6 stream-img with evidence and one S1 block of off and off2; plan: blocks of the scenarios below; quick: one run of each variant below, in that order, of the first scenario below, without a warm-up'
         type: choice
-        options: [build, smoke, plan]
+        options: [build, smoke, plan, quick]
         default: build
       scenarios:
         description: 'plan mode: scenarios, comma-separated (S1..S6)'
@@ -48,6 +48,10 @@ on:
         description: 'Evidence runs: a session inactivity timeout of this many seconds, and a launch of the app after it expired, so the SDK ends the killed session (0: off)'
         type: string
         default: '45'
+      fps:
+        description: 'The capture rate the app asks the SDK for (fmFps); empty: the SDK default'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -73,6 +77,7 @@ jobs:
       FM_EVIDENCE: ${{ inputs.evidence }}
       FM_SEED: ${{ inputs.seed }}
       FM_RELAUNCH: ${{ inputs.relaunch }}
+      FM_FPS: ${{ inputs.fps }}
     steps:
       - uses: actions/checkout@v4
 
@@ -160,6 +165,7 @@ jobs:
       FM_EVIDENCE: ${{ inputs.evidence }}
       FM_SEED: ${{ inputs.seed }}
       FM_RELAUNCH: ${{ inputs.relaunch }}
+      FM_FPS: ${{ inputs.fps }}
       FM_XVFB: /usr/bin/Xvfb
       FM_DISPLAY: ':78'
     steps:
