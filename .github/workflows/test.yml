@@ -32,10 +32,7 @@ jobs:
       - name: Install dependencies
         run: |
           flutter --version
-          flutter pub get
-          for p in packages/traceway_video fieldtest/fieldmart_ui fieldtest/app_off fieldtest/app_sdk; do
-            (cd "$p" && flutter pub get)
-          done
+          bash tool/pub_get_all.sh
 
       # Infos (deprecations in a newer Flutter) are reported, not fatal.
       - name: Analyze
