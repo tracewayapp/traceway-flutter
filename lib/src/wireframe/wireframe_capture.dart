@@ -375,6 +375,10 @@ class WireframeCapture {
     // A marker key can sit on any widget, so a blur mask still lets the
     // widget's own kind be read below.
     if (mask != null) s = s.copy(maskText: true, blockImages: true);
+    // Drawn from a picture of itself (a route during a zoom transition).
+    if (widget is SnapshotWidget && widget.controller.allowSnapshotting) {
+      s = s.copy(snapshot: true);
+    }
     if (widget is Icon) {
       s = s.copy(hint: const _IconHint());
     } else if (widget is Image) {
@@ -495,9 +499,12 @@ class WireframeCapture {
     }
     if (t.isDegenerate) return;
 
-    if (ro.isRepaintBoundary && !identical(ro, _root)) {
+    if (ro.isRepaintBoundary && !identical(ro, _root) && !s.snapshot) {
       // A repaint boundary that was left out of the last frame (a route
       // under an opaque one, an inactive tab) has no layer in the tree.
+      // Nor has one under a SnapshotWidget that draws a picture of its
+      // child, which is on screen all the same: both routes of a zoom page
+      // transition, for as long as it runs.
       // ignore: invalid_use_of_protected_member
       final layer = ro.layer;
       if (layer == null || !layer.attached) return;
@@ -1823,6 +1830,7 @@ class _Scope {
     required this.clip,
     this.maskText = false,
     this.blockImages = false,
+    this.snapshot = false,
     this.hint,
     this.image,
   });
@@ -1841,6 +1849,10 @@ class _Scope {
   final Rect clip;
   final bool maskText;
   final bool blockImages;
+
+  /// Under a [SnapshotWidget] that paints its child into a picture: the
+  /// repaint boundaries below have no layer in the tree, painted or not.
+  final bool snapshot;
   final _Hint? hint;
   final ImageProvider? image;
 
@@ -1852,6 +1864,7 @@ class _Scope {
     Rect? clip,
     bool? maskText,
     bool? blockImages,
+    bool? snapshot,
     _Hint? hint,
     ImageProvider? image,
   }) =>
@@ -1863,6 +1876,7 @@ class _Scope {
         clip: clip ?? this.clip,
         maskText: maskText ?? this.maskText,
         blockImages: blockImages ?? this.blockImages,
+        snapshot: snapshot ?? this.snapshot,
         hint: hint ?? this.hint,
         image: image ?? this.image,
       );

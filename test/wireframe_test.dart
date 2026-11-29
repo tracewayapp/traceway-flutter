@@ -589,6 +589,51 @@ void main() {
       }
     });
 
+    testWidgets('a zoom page transition is not a blank screen', (tester) async {
+      // The default on Linux and Windows: each route is drawn from a
+      // snapshot while it animates.
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(RepaintBoundary(
+        key: _rootKey,
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          navigatorKey: nav,
+          theme: ThemeData(
+            pageTransitionsTheme: PageTransitionsTheme(builders: {
+              for (final platform in TargetPlatform.values)
+                platform: const ZoomPageTransitionsBuilder(),
+            }),
+          ),
+          home: const Scaffold(body: Text('home')),
+        ),
+      ));
+      expect(allText(_capture(WireframeCapture())), contains('home'));
+      nav.currentState!.push(MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('product'))));
+      await tester.pump();
+      for (var ms = 50; ms < 300; ms += 50) {
+        await tester.pump(const Duration(milliseconds: 50));
+        final text = allText(_capture(WireframeCapture()));
+        expect(text, anyOf(contains('home'), contains('product')),
+            reason: '$ms ms into the push');
+      }
+      await tester.pumpAndSettle();
+      final settled = allText(_capture(WireframeCapture()));
+      expect(settled, contains('product'));
+      expect(settled, isNot(contains('home')));
+
+      nav.currentState!.pop();
+      await tester.pump();
+      for (var ms = 50; ms < 300; ms += 50) {
+        await tester.pump(const Duration(milliseconds: 50));
+        final text = allText(_capture(WireframeCapture()));
+        expect(text, anyOf(contains('home'), contains('product')),
+            reason: '$ms ms into the pop');
+      }
+      await tester.pumpAndSettle();
+      expect(allText(_capture(WireframeCapture())), contains('home'));
+    });
+
     testWidgets('a dialog shows over the page', (tester) async {
       await tester.pumpWidget(_app(Builder(
         builder: (context) => Scaffold(
