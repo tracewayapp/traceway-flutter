@@ -168,4 +168,18 @@ void main() {
       expect(jsonEncode(await send(r, 0, 1)), contains(a));
     },
   );
+  test(
+      'a picture on screen goes up again with every segment that shows it: '
+      'the 4 MiB of pictures a session encodes do not bound what it uploads',
+      () async {
+    final r = recorder()
+      ..addFrameForTest(frame(screen([rule(20, url(1000))]), 1));
+    final first = (await r.captureRecording('a', since: at(0), until: at(3)))!;
+    // Nothing new was captured: the same screen, carried over.
+    final second = (await r.captureRecording('b', since: at(3), until: at(5)))!;
+    for (final clip in [first, second]) {
+      expect(clip.events.where((e) => e['type'] == 2), hasLength(1));
+      expect(jsonEncode(clip.events), contains(url(1000)));
+    }
+  });
 }

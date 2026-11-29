@@ -11,7 +11,7 @@ import 'replay_source.dart';
 ///
 /// - `off` stops recording and forgets the frames.
 /// - `buffer` keeps the last frames in the recorder's ring buffer (150
-///   frames, about 10 s by default) and uploads a clip only when a trigger or
+///   frames, about 30 s by default) and uploads a clip only when a trigger or
 ///   capture flushes it.
 /// - `stream` (a capture or trigger that asks for replay, or a rule) uploads
 ///   the session as consecutive segments, one every [segmentMs]; after the

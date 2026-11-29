@@ -18,7 +18,9 @@ Future<http.Response> postWithTimeout(
   final request = http.AbortableRequest('POST', url, abortTrigger: abort.future)
     ..headers.addAll(headers)
     ..bodyBytes = body;
-  final timer = Timer(timeout, abort.complete);
+  final timer = Timer(timeout, () {
+    if (!abort.isCompleted) abort.complete();
+  });
   try {
     // A client that cannot abort (a mock, a wrapper) is still not waited
     // for past the time.

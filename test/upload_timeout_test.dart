@@ -1,11 +1,14 @@
 // An upload that takes too long is aborted, not left running behind the
 // retry that follows it.
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:traceway/src/core/endpoints.dart';
+import 'package:traceway/src/core/timed_post.dart';
 import 'package:traceway/src/opamp/client.dart';
 import 'package:traceway/src/opamp/messages.dart';
 import 'package:traceway/src/persistence/outbox.dart';
@@ -35,6 +38,8 @@ class _Hanging extends http.BaseClient {
     return answer.future;
   }
 }
+
+class _LocalHttp extends HttpOverrides {}
 
 void main() {
   testWidgets('an OTLP request that times out is aborted before it is sent '
@@ -97,5 +102,49 @@ void main() {
     client.stop();
     expect(server.requests, hasLength(1));
     expect(server.open, 0, reason: 'the poll given up is still open');
+  });
+  test("dart:io's client closes the connection of a request that timed out",
+      () async {
+    // Takes the request and never answers.
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    var posts = 0;
+    final hungUp = Completer<void>();
+    server.listen((socket) {
+      var post = false;
+      void closed() {
+        if (post && !hungUp.isCompleted) hungUp.complete();
+        socket.destroy();
+      }
+
+      socket.listen((data) {
+        // Something else on a test machine may connect too.
+        if (!post && String.fromCharCodes(data.take(5)) == 'POST ') {
+          post = true;
+          posts++;
+        }
+      }, onDone: closed, onError: (Object _) => closed());
+    });
+    // The test binding answers 400 for dart:io's own client: this one is
+    // dart:io's as an app has it.
+    final client = IOClient(_LocalHttp().createHttpClient(null));
+    addTearDown(client.close);
+    Object? error;
+    try {
+      await postWithTimeout(
+        client,
+        Uri.parse('http://127.0.0.1:${server.port}/v1/logs'),
+        headers: const {'Content-Type': 'application/x-protobuf'},
+        body: List.filled(2000, 7),
+        timeout: const Duration(milliseconds: 300),
+      );
+    } catch (e) {
+      error = e;
+    }
+    expect(error, isNotNull);
+    // The server sees the client hang up; without the abort the socket
+    // stays open for as long as the server keeps it.
+    await hungUp.future.timeout(const Duration(seconds: 10));
+    expect(posts, 1);
   });
 }
