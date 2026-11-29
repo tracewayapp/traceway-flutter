@@ -103,11 +103,16 @@ class ReplayController {
     final effective =
         mode == Mode.stream && !sessionSampled ? Mode.buffer : mode;
     final previous = _mode;
-    if (previous == Mode.stream && effective != Mode.stream) {
+    if (previous == Mode.stream &&
+        effective != Mode.stream &&
+        !_sessionStarting) {
       // What was recorded since the last segment still belongs to the
-      // session that was streaming.
+      // session that was streaming. A session that starts outside the
+      // sample has streamed nothing: the one before it uploaded its last
+      // segment when it ended.
       _cutSegment();
     }
+    _sessionStarting = false;
     _mode = effective;
     if (effective == Mode.stream && previous != Mode.stream) {
       final now = _now();
@@ -333,10 +338,24 @@ class ReplayController {
     _sessionCursor = null;
   }
 
+  /// The SDK is shutting down: a streaming session uploads what it
+  /// recorded since its last segment, and the timer cuts no other while
+  /// that one is sent. [drain] waits for it; [stop] follows.
+  void finish(String sessionId) {
+    _cutSegment(session: sessionId);
+    _stopTimer();
+  }
+
+  /// A session started. The client applies the mode for it next: until
+  /// then the mode is the one the session before it had.
   void onSessionStart() {
     _sessionCursor = _mode == Mode.stream ? _now() : null;
     _streamed = false;
+    _sessionStarting = true;
   }
+
+  /// Whether a session started and [apply] has not been called for it yet.
+  bool _sessionStarting = false;
 
   /// The app is leaving the foreground: a streaming session cuts its
   /// segment now, while the platform encoder still works. Inactive comes

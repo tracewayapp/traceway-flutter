@@ -12,10 +12,48 @@ import 'package:traceway/src/replay/recordings_transport.dart';
 import 'package:traceway/src/replay/replay_controller.dart';
 import 'package:traceway/src/replay/replay_source.dart';
 import 'package:traceway/src/session/session_manager.dart';
+import 'package:traceway/src/traceway_client.dart';
+import 'package:traceway/src/traceway_options.dart';
 
 import 'support.dart';
 
 void main() {
+  group('shutdown', () {
+    tearDown(TracewayClient.resetForTest);
+
+    test('while streaming, uploads the session\'s last segment', () async {
+      final h = await startHarness(
+          options: const TracewayOptions(
+              remoteConfig: false,
+              screenCapture: true,
+              collection: {
+            'replay': {'mode': 'stream'}
+          }));
+      final source = FakeReplaySource();
+      h.client.replaySource = source;
+      expect(h.client.replay.mode, Mode.stream);
+      final session = h.client.currentSessionId!;
+      expect(source.captures, isEmpty);
+
+      // A logout, or consent withdrawn, some seconds after the last
+      // segment: what was recorded since is the end of the session.
+      final before = DateTime.now();
+      await h.client.shutdown();
+      expect(source.captures.map((capture) => capture.clipId),
+          ['${session}_0']);
+      expect(source.captures.single.until!.isBefore(before), isFalse);
+      final posted = [
+        for (final post in h.requestsTo('/api/recordings'))
+          for (final segment
+              in (jsonDecode(utf8.decode(gzip.decode(post.bodyBytes)))
+                  as Map)['segments'] as List)
+            (segment as Map)['sessionId'],
+      ];
+      expect(posted, [session]);
+      expect(source.running, isFalse);
+    });
+  });
+
   group('SessionManager', () {
     late int now;
     late List<String> events;
@@ -476,6 +514,58 @@ void main() {
       final c = controller()
         ..apply(Mode.stream, maxAgeMs: 600000, sessionSampled: false);
       expect(c.mode, Mode.buffer);
+    });
+
+    test('a session outside the replay sample gets no segment when it '
+        'follows a streamed one', () async {
+      final source = FakeReplaySource();
+      final c = controller()
+        ..attach(source)
+        ..apply(Mode.stream, maxAgeMs: 600000);
+      addTearDown(c.stop);
+      now = now.add(const Duration(seconds: 4));
+      // The session ends in the app (idle, or its longest time): the next
+      // touch starts another, which is not sampled. The client tells the
+      // controller in this order.
+      c.onSessionEnd('s1');
+      session = 's2';
+      c.onSessionStart();
+      now = now.add(const Duration(milliseconds: 1));
+      c.apply(Mode.stream, maxAgeMs: 600000, sessionSampled: false);
+      await c.drain();
+      expect(c.mode, Mode.buffer);
+      expect(source.captures.map((capture) => capture.clipId), ['s1_0']);
+      expect(segments().map((segment) => segment['sessionId']), ['s1']);
+      expect(c.hasReplayFor('s2'), isFalse);
+      expect(c.budget.snapshot('s2')['traceway.collection.events'], 0);
+
+      // A session that leaves the sample while it streams (the rate was
+      // lowered) still uploads what it recorded since its last segment.
+      session = 's3';
+      c.onSessionStart();
+      c.apply(Mode.stream, maxAgeMs: 600000);
+      now = now.add(const Duration(seconds: 3));
+      c.apply(Mode.stream, maxAgeMs: 600000, sessionSampled: false);
+      await c.drain();
+      expect(source.captures.last.clipId, startsWith('s3_'));
+    });
+
+    testWidgets('finish cuts the last segment and stops the timer',
+        (tester) async {
+      final source = FakeReplaySource();
+      final c = controller(segmentMs: 8000)
+        ..attach(source)
+        ..apply(Mode.stream, maxAgeMs: 600000);
+      addTearDown(c.stop);
+      now = now.add(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 3));
+      c.finish('s1');
+      final cut = now;
+      expect(source.captures.single.until, cut);
+      // A flush that takes longer than a segment cuts no second one.
+      now = now.add(const Duration(seconds: 20));
+      await tester.pump(const Duration(seconds: 20));
+      expect(source.captures, hasLength(1));
     });
 
     test('the last streamed segment belongs to the session that ended',

@@ -2211,6 +2211,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       guarded('session end', () {
         final session = _sessions?.current;
         if (session != null) {
+          // A streaming session uploads its last segment, as when it ends
+          // on its own; the flush below waits for it.
+          guarded('replay session', () => _replay.finish(session.id));
           _emitSessionEnd(session, DateTime.now().millisecondsSinceEpoch);
         }
         // The session may go on after a restart: its memory is observed
