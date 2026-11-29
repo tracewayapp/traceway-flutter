@@ -317,7 +317,7 @@ A capture uploads what the device holds from its lookback window and then stream
 - **From the dashboard**: the Capture button on a session or issue targets one installation (`service.instance.id`), user (`user.id`) or session. The device starts it at its next poll; cancelling it stops the streaming at the poll after that. Each capture's lookback is uploaded once per installation.
 - **From a trigger** (`{"type": "capture", ...}` action): started on the device the moment the trigger fires, with the id `<trigger id>:<start time in ms>`. It survives app restarts until it ends; firing again only extends it.
 
-While a capture streams replay, the recording leaves as consecutive segments of about 8 seconds that start where the previous one ended: rrweb segments in [wireframe](#wireframe) mode, MP4 segments with the [video add-on](#video-replay-add-on). An exception during a streaming capture still gets a clip of its own.
+While a capture streams replay, the recording leaves as consecutive segments of 10 seconds by default (0.8 of the frame ring, `maxBufferFrames` / `fps`, at most 10 s, so a segment leaves before the ring wraps) that start where the previous one ended: rrweb segments in [wireframe](#wireframe) mode, MP4 segments with the [video add-on](#video-replay-add-on). An exception during a streaming capture still gets a clip of its own.
 
 ### Recording triggers
 
@@ -410,7 +410,7 @@ TracewayOptions(
 )
 ```
 
-Instead of pictures, the SDK records the widget tree. After a frame the app drew (at most `fps` times a second, and not at all while nothing changes) it walks the elements under `Traceway` and turns what they paint into HTML: boxes with their colors, gradients, borders, corners and shadows, text with its size, weight and color, clips, opacity, transforms and scroll positions, as absolutely positioned elements nested the way Flutter paints them. What changes from one frame to the next becomes an rrweb mutation, so the dashboard replays the session with the same player as a browser session, taps and drags included. The Android and iOS SDKs record the same kind of wireframe, with the same stylesheet.
+Instead of pictures, the SDK records the widget tree. After a frame the app drew (at most `fps` times a second, within 100 ms of the UI isolate in any second, and not at all while nothing changes; once more as soon as that allows when a scroll comes to rest, a route changes or typing pauses: see [the capture rules](docs/wireframe.md)) it walks the elements under `Traceway` and turns what they paint into HTML: boxes with their colors, gradients, borders, corners and shadows, text with its size, weight and color, clips, opacity, transforms and scroll positions, as absolutely positioned elements nested the way Flutter paints them. What changes from one frame to the next becomes an rrweb mutation, so the dashboard replays the session with the same player as a browser session, taps and drags included. The Android and iOS SDKs record the same kind of wireframe, with the same stylesheet.
 
 - **Small and cheap.** No screenshot is taken and no video is encoded: a segment is a few kilobytes of JSON (plus the small picture of each new image, made off the UI isolate, when `replay.images` allows), and recording costs a walk of the tree after the frames that changed something. A wireframe frame is taken only when the screen changed, so the ring of `maxBufferFrames` covers at least as long as video.
 - **Every platform**, Linux and Windows included: no video encoder and no native code are needed.
@@ -685,7 +685,7 @@ Shared with the Android and iOS SDKs, in their order, then Flutter's own:
 | `serviceName` | `flutter-app` | Sent as `service.name` |
 | `environment` | — | Sent as `deployment.environment.name` |
 | `attributes` | `{}` | Attributes attached to every record, and reported to the server for remote-config targeting |
-| `screenCapture` | `false` | Record the screen: the last ~10 seconds go up with an exception, and captures can stream it (see [Session replay](#session-replay)) |
+| `screenCapture` | `false` | Record the screen: up to the last 30 seconds go up with an exception, and captures can stream it (see [Session replay](#session-replay)) |
 | `replayImages` | `always` | The most a wireframe may show of images (`TracewayImagePolicy.off`, `.wifi`, `.always`), the ceiling of `replay.images` (see [Images](#images)) |
 | `fps` | `5` | Screen captures a second at most (1–5; more is taken as 5, 0 or less as the default). A wireframe is captured only when the screen changed, less often while its captures fall behind |
 | `maxBufferFrames` | `150` | Frames in the recording ring buffer (~30s of video at 5 fps); the upper bound of every clip |
