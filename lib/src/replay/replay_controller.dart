@@ -14,7 +14,9 @@ import 'replay_source.dart';
 ///   frames, about 10 s by default) and uploads a clip only when a trigger or
 ///   capture flushes it.
 /// - `stream` (a capture or trigger that asks for replay, or a rule) uploads
-///   the session as consecutive video segments, one every [segmentMs].
+///   the session as consecutive segments, one every [segmentMs]; after the
+///   first, a window in which a wireframe recorder captured nothing new (a
+///   screen that stayed as it was) uploads none.
 ///
 /// The session's segments never overlap: each starts where the previous one
 /// uploaded for the session ended, so the dashboard plays them in a row.
@@ -61,6 +63,10 @@ class ReplayController {
 
   /// The end of the last frames uploaded as part of the current session.
   DateTime? _sessionCursor;
+
+  /// Whether the stream has uploaded a segment since it started: the first
+  /// one goes up even when the screen has not changed since.
+  bool _streamed = false;
 
   /// Whether the app left the foreground (inactive, then paused) and has not
   /// come back yet.
@@ -110,6 +116,7 @@ class ReplayController {
       if (cursor == null || now.difference(cursor).inMilliseconds > 1000) {
         _sessionCursor = now;
       }
+      _streamed = false;
     }
     _sync();
   }
@@ -216,6 +223,18 @@ class ReplayController {
         !source.hasFrames(since: since, until: until)) {
       return;
     }
+    // A screen that stayed as it was since the last segment is not sent
+    // again, as the browser SDK sends nothing for an idle page. The next
+    // segment starts with the whole screen, as every segment does, so it
+    // plays on its own after the gap.
+    final Object recorder = source;
+    if (_streamed &&
+        recorder is ChangeSource &&
+        !guardedOr('replay changes', true,
+            () => recorder.hasChanges(since: since, until: until))) {
+      return;
+    }
+    _streamed = true;
     _encode(since: since, until: until, session: id, index: nextSegmentIndex());
   }
 
@@ -305,6 +324,7 @@ class ReplayController {
 
   void onSessionStart() {
     _sessionCursor = _mode == Mode.stream ? _now() : null;
+    _streamed = false;
   }
 
   /// The app is leaving the foreground: a streaming session cuts its
