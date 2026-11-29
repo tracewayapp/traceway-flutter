@@ -718,6 +718,71 @@ void main() {
       recorder.stop();
     });
 
+    testWidgets(
+        'after the wall clock is set back a clip shows what came before and '
+        'after, in order', (tester) async {
+      final key = GlobalKey();
+      final label = ValueNotifier('one');
+      await tester.pumpWidget(RepaintBoundary(
+          key: key,
+          child: Directionality(
+              textDirection: TextDirection.ltr,
+              child: ValueListenableBuilder<String>(
+                  valueListenable: label,
+                  builder: (_, text, __) => Text(text)))));
+      var wall = DateTime.utc(2026, 1, 1, 12);
+      final recorder = WireframeRecorder(
+          rootKey: key,
+          maxFrames: 10,
+          now: () => wall,
+          uptimeMs: () => tester.binding.clock.now().millisecondsSinceEpoch)
+        ..start();
+      Future<void> show(String text) async {
+        wall = wall.add(const Duration(seconds: 2));
+        label.value = text;
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      await tester.pump(const Duration(milliseconds: 1));
+      await show('two');
+      recorder.pointerDown(1, const Offset(5, 5), touch: true);
+      expect(recorder.bufferedFrameCount, 2);
+
+      // Ten minutes back: what is in the ring is, by the clock, still to
+      // come.
+      wall = wall.subtract(const Duration(minutes: 10));
+      await show('three');
+      expect(recorder.bufferedFrameCount, 3);
+      wall = wall.add(const Duration(seconds: 1));
+
+      // The clip of an exception now: the last 30 s.
+      final since = wall.subtract(const Duration(seconds: 30));
+      expect(recorder.hasFrames(since: since, until: wall), isTrue);
+      final clip = (await tester.runAsync(() =>
+          recorder.captureRecording('clip', since: since, until: wall)))!;
+      final text = jsonEncode(clip.events);
+      expect(text, contains('three'), reason: 'the screen after the step');
+      expect(text.indexOf('"one"'), greaterThan(0));
+      expect(text.indexOf('"one"'), lessThan(text.indexOf('"two"')));
+      expect(text.indexOf('"two"'), lessThan(text.indexOf('"three"')));
+      final stamps = [for (final e in clip.events) e['timestamp'] as int];
+      expect(stamps, [...stamps]..sort(), reason: 'in the order recorded');
+      expect(stamps.first, greaterThanOrEqualTo(since.millisecondsSinceEpoch));
+      expect(stamps.last, lessThanOrEqualTo(wall.millisecondsSinceEpoch));
+      // The touch before the step is in it too, before the screen after.
+      expect(clip.events.where((e) => (e['data'] as Map)['source'] == 2),
+          isNotEmpty);
+
+      // A segment of the last 2 s starts with the screen showing then.
+      final recent = wall.subtract(const Duration(seconds: 2));
+      expect(recorder.hasChanges(since: recent, until: wall), isTrue);
+      final segment = (await tester.runAsync(() =>
+          recorder.captureRecording('seg', since: recent, until: wall)))!;
+      expect(jsonEncode(segment.events), contains('three'));
+      recorder.stop();
+    });
+
     test('a recorder paces on a clock of its own, not on the wall clock',
         () {
       // Nothing is injected, as in an app.

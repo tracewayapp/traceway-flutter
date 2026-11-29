@@ -187,7 +187,13 @@ class ReplayController {
     if (session == null && !hasException) return false;
     var from = since;
     final cursor = _sessionCursor;
-    if (session != null && cursor != null && cursor.isAfter(from)) {
+    // (A cursor later than now: the wall clock was set back since. The
+    // window is the lookback then, not empty until the clock has caught
+    // up.)
+    if (session != null &&
+        cursor != null &&
+        cursor.isAfter(from) &&
+        !cursor.isAfter(until)) {
       from = cursor;
     }
     var clipped = false;

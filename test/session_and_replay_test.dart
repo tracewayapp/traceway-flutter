@@ -568,6 +568,56 @@ void main() {
       expect(source.captures, hasLength(1));
     });
 
+    test('the wall clock set back: a lookback flush still makes the '
+        'session\'s clip', () async {
+      final source = FakeReplaySource();
+      final c = controller()
+        ..attach(source)
+        ..apply(Mode.buffer, maxAgeMs: 600000);
+      expect(c.flush(30000, null), isTrue);
+      // The user, or the network's time, sets the clock back ten minutes:
+      // the end of the last clip is, by the clock, still to come.
+      now = now.subtract(const Duration(minutes: 10));
+      now = now.add(const Duration(seconds: 5));
+      expect(c.flush(30000, null), isTrue,
+          reason: 'not held back until the clock has caught up');
+      await c.drain();
+      expect(source.captures, hasLength(2));
+      expect(source.captures.last.since,
+          now.subtract(const Duration(seconds: 30)));
+      expect(source.captures.last.until, now);
+      // From then on the clips follow each other again.
+      final second = now;
+      now = now.add(const Duration(seconds: 5));
+      expect(c.flush(30000, null), isTrue);
+      await c.drain();
+      expect(source.captures.last.since, second);
+    });
+
+    test('the wall clock set back: the stream goes on from the next cut',
+        () async {
+      final source = FakeReplaySource();
+      final c = controller()
+        ..attach(source)
+        ..apply(Mode.stream, maxAgeMs: 600000);
+      addTearDown(c.stop);
+      now = now.add(const Duration(seconds: 4));
+      c.onInactive();
+      expect(source.captures, hasLength(1));
+      now = now.subtract(const Duration(minutes: 10));
+      now = now.add(const Duration(seconds: 4));
+      // The window from the last cut to now is empty by the clock; the
+      // cursor moves back with it.
+      c.onInactive();
+      final moved = now;
+      now = now.add(const Duration(seconds: 4));
+      c.onInactive();
+      await c.drain();
+      expect(source.captures, hasLength(2));
+      expect(source.captures.last.since, moved);
+      expect(source.captures.last.until, now);
+    });
+
     test('the last streamed segment belongs to the session that ended',
         () async {
       final source = FakeReplaySource();
