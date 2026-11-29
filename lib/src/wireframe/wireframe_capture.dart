@@ -353,6 +353,16 @@ class WireframeCapture {
       return;
     }
     final widget = element.widget;
+    // Hidden with its size kept: the render object under it skips its paint
+    // without saying so in paintsChild, so nothing below is on screen (a
+    // filled CupertinoTextField's placeholder, the labels of a navigation
+    // bar that shows none).
+    if ((widget is Visibility && !widget.visible && widget.maintainSize) ||
+        (widget is SliverVisibility &&
+            !widget.visible &&
+            widget.maintainSize)) {
+      return;
+    }
     var s = scope;
     final mask = maskModeOf(widget);
     if (mask is TracewayMaskBlank) {
@@ -570,6 +580,11 @@ class WireframeCapture {
     if (ro is RenderSliver) {
       final geometry = ro.geometry;
       if (geometry == null || !geometry.visible) return;
+      // At opacity 0 it paints nothing, and does not say so in paintsChild.
+      if (ro is RenderSliverOpacity &&
+          ui.Color.getAlphaFromOpacity(ro.opacity) == 0) {
+        return;
+      }
       _visitChildren(element, s.copy(ro: ro, transform: t));
       return;
     }

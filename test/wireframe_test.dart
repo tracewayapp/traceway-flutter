@@ -7,7 +7,11 @@ import 'dart:ui' show ImageFilter, instantiateImageCodec;
 
 // ignore: deprecated_member_use
 import 'package:flutter/cupertino.dart'
-    show CupertinoAlertDialog, CupertinoDialogAction, showCupertinoDialog;
+    show
+        CupertinoAlertDialog,
+        CupertinoDialogAction,
+        CupertinoTextField,
+        showCupertinoDialog;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
@@ -516,6 +520,73 @@ void main() {
       expect(allText(screen), contains('second page'));
       expect(allText(screen), isNot(contains('tab B')),
           reason: 'the page under an opaque route is not painted');
+    });
+
+    testWidgets('leaves out what is hidden in place', (tester) async {
+      // A Visibility that keeps its child's size, and a sliver at opacity
+      // 0, paint nothing without saying so in paintsChild.
+      final filled = TextEditingController(text: 'abc');
+      addTearDown(filled.dispose);
+      await tester.pumpWidget(_app(Scaffold(
+        body: Column(children: [
+          const Visibility.maintain(visible: false, child: Text('kept size')),
+          const Visibility(
+            visible: false,
+            maintainSize: true,
+            maintainAnimation: true,
+            maintainState: true,
+            child: Text('4242 4242'),
+          ),
+          const Visibility.maintain(child: Text('shown in place')),
+          // Flutter hides a filled field's placeholder this way.
+          CupertinoTextField(controller: filled, placeholder: 'Search'),
+          const Expanded(
+            child: CustomScrollView(slivers: [
+              SliverOpacity(
+                opacity: 0,
+                sliver: SliverToBoxAdapter(child: Text('sliver hidden')),
+              ),
+              SliverVisibility.maintain(
+                visible: false,
+                sliver: SliverToBoxAdapter(child: Text('sliver kept size')),
+              ),
+              SliverOpacity(
+                opacity: 0.5,
+                sliver: SliverToBoxAdapter(child: Text('sliver faded')),
+              ),
+              SliverVisibility.maintain(
+                sliver: SliverToBoxAdapter(child: Text('sliver shown')),
+              ),
+            ]),
+          ),
+        ]),
+        // And a navigation bar's labels when both kinds are off.
+        bottomNavigationBar: BottomNavigationBar(
+          showSelectedLabels: false,
+          showUnselectedLabels: false,
+          items: const [
+            BottomNavigationBarItem(icon: Icon(Icons.home), label: 'Home tab'),
+            BottomNavigationBarItem(icon: Icon(Icons.person), label: 'Me tab'),
+          ],
+        ),
+      )));
+      final text =
+          allText(_capture(WireframeCapture()..maskAllInputs = false));
+      expect(text, contains('shown in place'));
+      expect(text, contains('abc'));
+      expect(text, contains('sliver faded'));
+      expect(text, contains('sliver shown'));
+      for (final hidden in [
+        'kept size',
+        '4242 4242',
+        'Search',
+        'sliver hidden',
+        'sliver kept size',
+        'Home tab',
+        'Me tab',
+      ]) {
+        expect(text, isNot(contains(hidden)), reason: hidden);
+      }
     });
 
     testWidgets('a dialog shows over the page', (tester) async {
