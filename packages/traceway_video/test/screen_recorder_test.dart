@@ -244,6 +244,27 @@ void main() {
       expect(r.bufferedFrameCount, greaterThan(0));
     });
 
+    testWidgets(
+        'a tick that comes while the last frame is still being taken is '
+        'dropped, not queued', (tester) async {
+      await tester.pumpWidget(app());
+      await _lifecycle(tester, AppLifecycleState.resumed);
+      final r = recorder();
+      await tester.runAsync(() async {
+        // Three ticks of the timer, the first frame not made yet.
+        final ticks = [
+          r.captureFrameForTest(),
+          r.captureFrameForTest(),
+          r.captureFrameForTest(),
+        ];
+        await Future.wait(ticks);
+      });
+      expect(r.bufferedFrameCount, 1);
+      // The next tick after it takes the next frame.
+      await tester.runAsync(r.captureFrameForTest);
+      expect(r.bufferedFrameCount, 2);
+    });
+
     testWidgets('a recorder stopped in the background records once it is back',
         (tester) async {
       await tester.pumpWidget(app());
