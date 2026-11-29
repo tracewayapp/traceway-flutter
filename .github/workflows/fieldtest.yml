@@ -16,7 +16,7 @@ on:
         options: [both, android, linux]
         default: both
       mode:
-        description: 'build: APKs only; smoke: S6 stream-img with evidence and one S1 block of off and off2; plan: blocks of the scenarios below; quick: one run of each variant below, in that order, of the first scenario below, without a warm-up'
+        description: 'build: APKs only; smoke: S6 stream-img with evidence and one S1 block of off and off2; plan: blocks of the scenarios below; quick: one run of each variant below, in that order, of the first scenario below, without a warm-up, as block number repetitions'
         type: choice
         options: [build, smoke, plan, quick]
         default: build
