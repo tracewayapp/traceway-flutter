@@ -499,7 +499,12 @@ class WireframeRecorder
       fontStack: wireframeFontStack(defaultTargetPlatform),
     );
     final built = Stopwatch()..start();
-    var background = input.frames.length > inlineClipFrames;
+    var nodes = 0;
+    for (final frame in input.frames) {
+      nodes += frame.nodes;
+    }
+    var background =
+        input.frames.length > inlineClipFrames || nodes > inlineClipNodes;
     WireframeClip clip;
     if (background) {
       try {
@@ -511,7 +516,8 @@ class WireframeRecorder
         clip = assembleWireframeClip(input);
       }
     } else {
-      // A few screens cost less to assemble than an isolate to start.
+      // A few small screens cost less to assemble than an isolate to
+      // start.
       clip = assembleWireframeClip(input);
     }
     built.stop();
@@ -537,8 +543,11 @@ class WireframeRecorder
     );
   }
 
-  /// A clip of more frames than this is assembled on a background isolate.
+  /// A clip of more frames than this, or of frames with more nodes than
+  /// [inlineClipNodes] between them, is assembled on a background isolate:
+  /// a few frames of a dense screen cost as much as many of a simple one.
   static const int inlineClipFrames = 8;
+  static const int inlineClipNodes = 1500;
 
   String? _lastClipIsolate;
 

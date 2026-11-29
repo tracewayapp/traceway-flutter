@@ -30,7 +30,8 @@ A wireframe records what the app paints, not its pixels. A frame the app drew, a
   the last one and the bank allow, whatever the backoff.
 
 The read is one walk of the tree into immutable `VNode`s on the UI isolate. The diff against the previous frame, the
-serialisation, the picture limit and the size of a clip of more than 8 frames run on a background isolate; pictures
+serialisation, the picture limit and the size of a clip of more than 8 frames, or of frames with more than 1500 nodes
+between them, run on a background isolate; pictures
 are rasterised on the raster thread and encoded on another isolate. Session events carry what the pacer did:
 `traceway.replay.capture_rate` (the median captures a second while capturing), `traceway.replay.captures`,
 `traceway.replay.dropped_captures`, and `traceway.replay.capture_ui_ms` and `traceway.replay.capture_total_ms` (the

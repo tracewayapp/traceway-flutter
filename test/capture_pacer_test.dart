@@ -525,6 +525,26 @@ void main() {
       await small.captureRecording('s', since: t0);
       expect(small.lastClipIsolate, Isolate.current.debugName);
     });
+
+    test('a clip of a few dense screens is assembled on another isolate too',
+        () async {
+      final t0 = DateTime.utc(2026, 1, 1, 12);
+      var now = t0;
+      final recorder =
+          WireframeRecorder(rootKey: GlobalKey(), maxFrames: 50, now: () => now);
+      // 3 frames, as the capture counts a screen of 600 nodes.
+      for (var i = 0; i < 3; i++) {
+        final frame = _frame(i, t0.add(Duration(milliseconds: 200 * i)));
+        recorder.addFrameForTest(WireframeFrame(
+            frame.screen, frame.size, frame.timestamp,
+            nodes: 600));
+      }
+      now = t0.add(const Duration(seconds: 3));
+      final clip = (await recorder.captureRecording('c', since: t0))!;
+      expect(3 * 600, greaterThan(WireframeRecorder.inlineClipNodes));
+      expect(recorder.lastClipIsolate, 'traceway wireframe clip');
+      expect(clip.events.where((e) => e['type'] == 3), hasLength(2));
+    });
   });
 
   group('WireframeRecorder', () {

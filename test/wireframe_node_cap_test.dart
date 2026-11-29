@@ -83,5 +83,8 @@ void main() {
             .contains('width:4px')),
         hasLength(2000));
     expect(capture.truncated, isFalse);
+    // The frame knows its size: a clip of a few such screens is not
+    // assembled on the UI isolate.
+    expect(frame.nodes, _all(frame.screen!).length);
   });
 }

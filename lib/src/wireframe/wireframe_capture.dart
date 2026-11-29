@@ -70,7 +70,12 @@ import 'wireframe_images.dart';
 
 /// One captured screen: the wireframe DOM of what the app painted.
 class WireframeFrame {
-  WireframeFrame(this.screen, this.size, this.timestamp, {this.href});
+  WireframeFrame(this.screen, this.size, this.timestamp,
+      {this.href, this.nodes = 0});
+
+  /// How many nodes the screen has, when the capture that made the frame
+  /// counted them: what a clip of it costs to assemble.
+  final int nodes;
 
   /// The element holding the screen ([screenNodeId]); null while nothing is
   /// on screen (the app is in the background, the recorder stopped).
@@ -218,9 +223,11 @@ class WireframeCapture {
       },
       children,
     ));
+    final nodes = _current.length;
     _previous = _current;
     _current = {};
-    return WireframeFrame(screen, root.size, timestamp, href: href);
+    return WireframeFrame(screen, root.size, timestamp,
+        href: href, nodes: nodes);
   }
 
   /// Forgets the previous frame, so the next capture shares nothing with it.
