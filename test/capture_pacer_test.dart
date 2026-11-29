@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:isolate';
 
+import 'package:flutter/material.dart' show MaterialApp, MaterialPageRoute;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:traceway/src/events/traceway_navigator_observer.dart';
 import 'package:traceway/src/replay/replay_source.dart';
 import 'package:traceway/src/traceway_client.dart';
 import 'package:traceway/src/traceway_options.dart';
@@ -128,8 +130,8 @@ void main() {
       clock.advanceTo(50);
       pacer.markDirty();
       clock.advanceTo(700);
-      // The ticks at 200 and 600 found the first capture still busy; each
-      // lengthened the interval.
+      // The ticks at 200 and 600 found the first capture still busy, one
+      // after the other: the first is its step, the second compounds it.
       expect(starts, [0]);
       expect(pacer.stats.dropped, 2);
       expect(pacer.intervalMs, 800);
@@ -137,6 +139,54 @@ void main() {
       clock.advanceTo(2000);
       // One capture of the screen as it is then, not one per lost tick.
       expect(starts, [0, 1400]);
+    });
+
+    test(
+        'one capture still processing past the interval lowers the rate one '
+        'step, not one for its dropped tick and one more for its length', () {
+      final clock = _Clock();
+      final starts = <int>[];
+      late CapturePacer pacer;
+      pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        // The first capture of a new route goes on elsewhere for 500 ms.
+        if (starts.length == 1) pacer.processingStarted();
+        pacer.markDirty();
+        return 1000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(500);
+      pacer.processingFinished();
+      // The tick at 200 found it busy: its one step.
+      expect(pacer.stats.dropped, 1);
+      expect(pacer.intervalMs, 400);
+      clock.advanceTo(3000);
+      // The next captures come 400 ms apart, not 800, and fast ones bring
+      // the rate back to 5 a second.
+      expect(starts.take(6), [0, 600, 1000, 1400, 1600, 1800]);
+    });
+
+    test(
+        'the first read of a new route, long enough to spend the time bank, '
+        'lowers the rate one step, however many ticks its cost holds back',
+        () {
+      final clock = _Clock();
+      final starts = <int>[];
+      late CapturePacer pacer;
+      pacer = _pacer(clock, () {
+        starts.add(clock.now);
+        pacer.markDirty();
+        // 5 ms a read; the second, at 200, takes 110 ms.
+        return starts.length == 2 ? 110000 : 5000;
+      });
+      pacer.markDirty();
+      clock.advanceTo(1300);
+      // Its length was its step (400 ms); the tick at 600 that the bank
+      // dropped takes none, and the bank holds the next read to 1200.
+      expect(pacer.stats.dropped, 1);
+      expect(pacer.intervalMs, 400);
+      clock.advanceTo(4000);
+      expect(starts.take(8), [0, 200, 1200, 1600, 2000, 2200, 2400, 2600]);
     });
 
     test(
@@ -210,10 +260,13 @@ void main() {
       });
       pacer.markDirty();
       clock.advanceTo(5000);
-      // The rate alone would have read at 400 and 1800: those ticks are
-      // dropped until the earlier read is a second old.
+      // The rate alone would have read at 400, 1400 and 2800: those ticks
+      // are dropped until the earlier read is a second old. Every read is
+      // heavy, so each but the first (whose length was its step already)
+      // steps the rate down, to one a second.
       expect(starts, [0, 1000, 2000, 3000, 4000, 5000]);
-      expect(pacer.stats.dropped, 2);
+      expect(pacer.stats.dropped, 3);
+      expect(pacer.intervalMs, 1000);
     });
 
     test('a settle capture still waits for the interval', () {
@@ -457,6 +510,55 @@ void main() {
       expect(recorder.keystrokes, 2);
       focus.unfocus();
       await tester.pump();
+      recorder.stop();
+    });
+
+    testWidgets(
+        'a route change is captured once the new route has built, whatever '
+        'the backoff', (tester) async {
+      final h = (await tester.runAsync(() => startHarness(
+          options: const TracewayOptions(
+              remoteConfig: false, screenCapture: true))))!;
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox());
+        await tester.runAsync(TracewayClient.resetForTest);
+      });
+      final key = GlobalKey();
+      final navigator = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(RepaintBoundary(
+        key: key,
+        child: MaterialApp(
+          navigatorKey: navigator,
+          navigatorObservers: [TracewayNavigatorObserver()],
+          home: const Text('home'),
+        ),
+      ));
+      final recorder = WireframeRecorder(
+          rootKey: key, maxFrames: 50, now: () => tester.binding.clock.now());
+      h.client.replaySource = recorder;
+      expect(recorder.isRunning, isTrue);
+      await tester.pump(const Duration(milliseconds: 1));
+      int captures() =>
+          recorder.captureAttributes['traceway.replay.captures']! as int;
+      expect(captures(), 1);
+      // Captures that stay busy put the pacer at one a second.
+      recorder.pacer.processingStarted();
+      for (var i = 0; i < 150; i++) {
+        recorder.markDirty();
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      recorder.pacer.processingFinished();
+      expect(recorder.captureIntervalMs, 1000);
+      expect(captures(), 1);
+      final frames = recorder.bufferedFrameCount;
+      navigator.currentState!.push(MaterialPageRoute<void>(
+          builder: (_) => const Text('product')));
+      // The route's first frame, and the capture after it.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(captures(), 2);
+      expect(recorder.bufferedFrameCount, frames + 1);
+      await tester.pumpAndSettle();
       recorder.stop();
     });
 

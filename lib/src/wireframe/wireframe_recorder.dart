@@ -207,6 +207,10 @@ class WireframeRecorder
   @visibleForTesting
   int get captureIntervalMs => _pacer.intervalMs;
 
+  /// The pacer, for tests that put it in a backoff.
+  @visibleForTesting
+  CapturePacer get pacer => _pacer;
+
   /// Number of distinct screens held; never more than the ring's capacity.
   @visibleForTesting
   int get bufferedFrameCount => _frames.length;
