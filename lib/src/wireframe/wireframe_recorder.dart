@@ -49,6 +49,7 @@ class WireframeRecorder
         _maxFrames = maxFrames < 2 ? 2 : maxFrames,
         _now = now ?? DateTime.now,
         _pacesOnWallClock = uptimeMs == null && now != null,
+        _injectedClock = uptimeMs != null || now != null,
         _uptimeMs = uptimeMs ??
             (now == null
                 ? _stopwatchMs()
@@ -101,6 +102,7 @@ class WireframeRecorder
   /// `now` paces too unless it gives its own.
   final int Function() _uptimeMs;
   final bool _pacesOnWallClock;
+  final bool _injectedClock;
 
   static int Function() _stopwatchMs() {
     final watch = Stopwatch()..start();
@@ -341,6 +343,7 @@ class WireframeRecorder
     final root = _roots.root;
     if (root == null) return 0;
     final now = _now();
+    final startedMs = _uptimeMs();
     final watch = Stopwatch()..start();
     try {
       final frame = _capture.capture(root, now, href: screenName?.call());
@@ -361,7 +364,12 @@ class WireframeRecorder
       _capture.reset();
       if (debug) print('Traceway: wireframe capture error: $e');
     }
-    return watch.elapsedMicroseconds;
+    // A clock a test gave measures the read too: where time only moves
+    // when the test says so, what a read costs on the machine the tests run
+    // on must not decide when the next capture comes.
+    return _injectedClock
+        ? (_uptimeMs() - startedMs) * 1000
+        : watch.elapsedMicroseconds;
   }
 
   @visibleForTesting
