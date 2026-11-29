@@ -589,8 +589,10 @@ class _TracewayHttpClientRequest implements HttpClientRequest {
     }
   }
 
+  /// The future [close] returns, as in dart:io: whoever handles an error
+  /// on it has handled the request's, read before [close] or after.
   @override
-  Future<HttpClientResponse> get done => _response ?? _inner.done;
+  Future<HttpClientResponse> get done => _response ??= _observe(_inner.done);
 
   @override
   void abort([Object? exception, StackTrace? stackTrace]) {
@@ -628,9 +630,11 @@ class _TracewayHttpClientRequest implements HttpClientRequest {
 
   @override
   void writeAll(Iterable<dynamic> objects, [String separator = '']) {
-    final s = objects.map((o) => o.toString()).join(separator);
+    // Gone over once: an iterable may compute its elements each time.
+    final parts = objects.toList();
+    final s = parts.map((o) => o.toString()).join(separator);
     _bytesWritten += utf8.encode(s).length;
-    _inner.writeAll(objects, separator);
+    _inner.writeAll(parts, separator);
   }
 
   @override

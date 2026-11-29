@@ -437,6 +437,83 @@ void main() {
     });
   });
 
+  group('dart:io requests', () {
+    test(
+        'done read before close is the future close returns: a request that '
+        'fails is handled once, and nothing is left unhandled', () async {
+      // Hangs up before it answers.
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      server.listen((socket) {
+        socket.listen((_) => socket.destroy(), onError: (_) {});
+      });
+      await startHarness();
+      final url = Uri.parse('http://127.0.0.1:${server.port}/hung-up');
+
+      /// What the request's `done` gave, the errors left to the zone, and
+      /// whether `close` returned the future `done` gave.
+      Future<(Object, List<Object>, bool)> run(HttpOverrides overrides) async {
+        final unhandled = <Object>[];
+        final handled = Completer<Object>();
+        var same = false;
+        final client =
+            HttpOverrides.runWithHttpOverrides(HttpClient.new, overrides);
+        runZonedGuarded(() async {
+          final request = await client.getUrl(url);
+          final done = request.done;
+          done.then<void>((_) {}, onError: handled.complete);
+          // dart:io returns `done` here: whoever handled it is finished.
+          same = identical(request.close(), done);
+        }, (error, _) => unhandled.add(error));
+        final error = await handled.future.timeout(const Duration(seconds: 10));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        client.close(force: true);
+        return (error, unhandled, same);
+      }
+
+      final plain = await run(_Plain());
+      expect(plain.$2, isEmpty);
+      expect(plain.$3, isTrue);
+      final sdk = await run(TracewayHttpOverrides(null));
+      expect(sdk.$1.runtimeType, plain.$1.runtimeType);
+      expect(sdk.$2, isEmpty, reason: 'an error only the SDK left unhandled');
+      expect(sdk.$3, isTrue);
+    });
+
+    test('writeAll goes over what it is given once', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final bodies = <String>[];
+      server.listen((request) async {
+        bodies.add(await utf8.decoder.bind(request).join());
+        request.response.statusCode = 204;
+        await request.response.close();
+      });
+      await startHarness();
+      final url = Uri.parse('http://127.0.0.1:${server.port}/parts');
+
+      /// How often the parts were computed.
+      Future<int> run(HttpOverrides overrides) async {
+        var computed = 0;
+        final client =
+            HttpOverrides.runWithHttpOverrides(HttpClient.new, overrides);
+        final request = await client.postUrl(url);
+        request.writeAll([1, 2, 3].map((n) {
+          computed++;
+          return 'part$n';
+        }), ',');
+        await (await request.close()).drain<void>();
+        client.close(force: true);
+        return computed;
+      }
+
+      expect(await run(_Plain()), 3);
+      expect(await run(TracewayHttpOverrides(null)), 3);
+      expect(bodies.where((b) => b.isNotEmpty),
+          ['part1,part2,part3', 'part1,part2,part3']);
+    });
+  });
+
   group('package:http', () {
     test('get is measured to the end of the body it reads', () async {
       final h = await startHarness();
