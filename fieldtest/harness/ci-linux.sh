@@ -45,5 +45,18 @@ case "$FM_MODE" in
       done
     done
     ;;
+  quick)
+    # The quick benchmark: one run of each variant, in the order given, all
+    # in block 1 so they pair, without a warm-up.
+    IFS=, read -ra scenarios <<< "$FM_SCENARIOS"
+    IFS=, read -ra variants <<< "$FM_VARIANTS"
+    order=0
+    for variant in "${variants[@]}"; do
+      python3 $H --display "$D" run "${common[@]}" --scenario "${scenarios[0]}" --variant "$variant" \
+        --block 1 --order "$order" "${fps[@]}" || status=1
+      order=$((order + 1))
+      sleep 3
+    done
+    ;;
 esac
 exit $status
