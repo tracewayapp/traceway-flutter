@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:dartastic_opentelemetry/dartastic_opentelemetry.dart';
 import 'package:dartastic_opentelemetry/proto/opentelemetry_proto_dart.dart'
     as proto;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:traceway/src/traceway_client.dart';
@@ -70,6 +72,77 @@ void main() {
     h.client.didChangeAppLifecycleState(AppLifecycleState.hidden);
     h.client.didChangeAppLifecycleState(AppLifecycleState.paused);
   }
+
+  group('leaving on a desktop, where an app is only ever inactive and hidden',
+      () {
+    tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    /// The names of the metrics [h] posted.
+    Set<String> posted(Harness h) => {
+          for (final post in h.requestsTo('/api/otel/v1/metrics'))
+            for (final rm in proto.ExportMetricsServiceRequest.fromBuffer(
+                    otlpBody(post))
+                .resourceMetrics)
+              for (final sm in rm.scopeMetrics)
+                for (final m in sm.metrics) m.name,
+        };
+
+    /// Waits for [done], which the leaving work reaches through the disk
+    /// and the event loop; fails after 5 s instead of waiting for ever.
+    Future<void> eventually(bool Function() done) async {
+      final watch = Stopwatch()..start();
+      while (!done() && watch.elapsed < const Duration(seconds: 5)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    }
+
+    bool left(Harness h) =>
+        posted(h).contains('cart.add') &&
+        File('${dir.path}/buffer.json').existsSync();
+
+    for (final platform in [
+      TargetPlatform.linux,
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+    ]) {
+      test('${platform.name}: a hidden window sends the metrics and saves '
+          'the buffer', () async {
+        debugDefaultTargetPlatformOverride = platform;
+        final h = await startHarness(stateDirectory: dir);
+        h.client.recordCount('cart.add');
+        h.client.recordLog('before the window was minimized');
+        // Minimized, or on a desktop that is not shown: Flutter never says
+        // paused or detached here.
+        h.client.didChangeAppLifecycleState(AppLifecycleState.inactive);
+        h.client.didChangeAppLifecycleState(AppLifecycleState.hidden);
+        await eventually(() => left(h));
+        expect(posted(h), contains('cart.add'),
+            reason: 'the run\'s metrics leave when the window is hidden');
+        final buffer = _read(File('${dir.path}/buffer.json'));
+        expect(jsonEncode(buffer), isNot(equals('{}')));
+      });
+    }
+
+    test('on a phone hidden is only a step on the way to paused', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final h = await startHarness(stateDirectory: dir);
+      h.client.recordCount('cart.add');
+      h.client.recordLog('before the app left');
+      h.client.didChangeAppLifecycleState(AppLifecycleState.inactive);
+      h.client.didChangeAppLifecycleState(AppLifecycleState.hidden);
+      await pumpEventQueue();
+      expect(posted(h), isNot(contains('cart.add')));
+      expect(File('${dir.path}/buffer.json').existsSync(), isFalse);
+      h.client.didChangeAppLifecycleState(AppLifecycleState.paused);
+      await eventually(() => left(h));
+      expect(left(h), isTrue);
+      // Once: the payload is not sent again by a later step.
+      final posts = h.requestsTo('/api/otel/v1/metrics').length;
+      h.client.didChangeAppLifecycleState(AppLifecycleState.detached);
+      await pumpEventQueue();
+      expect(h.requestsTo('/api/otel/v1/metrics'), hasLength(posts));
+    });
+  });
 
   test('going to the background sends what replay used so far', () async {
     final (h, session) = await sessionWithReplay();

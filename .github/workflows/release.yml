@@ -49,12 +49,11 @@ jobs:
             fi
           done
 
-      # Both packages: the analysis at the root covers packages/ too, and an
-      # add-on without its dependencies is full of unresolved imports.
+      # Every package: the analysis at the root covers the add-on and the
+      # field-test apps too, and one without its dependencies is full of
+      # unresolved imports. The same list as the tests on a pull request.
       - name: Install dependencies
-        run: |
-          flutter pub get
-          (cd packages/traceway_video && flutter pub get)
+        run: bash tool/pub_get_all.sh
 
       # Infos (deprecations in a newer Flutter) are reported, not fatal.
       - name: Analyze

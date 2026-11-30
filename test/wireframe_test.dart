@@ -7,7 +7,11 @@ import 'dart:ui' show ImageFilter, instantiateImageCodec;
 
 // ignore: deprecated_member_use
 import 'package:flutter/cupertino.dart'
-    show CupertinoAlertDialog, CupertinoDialogAction, showCupertinoDialog;
+    show
+        CupertinoAlertDialog,
+        CupertinoDialogAction,
+        CupertinoTextField,
+        showCupertinoDialog;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
@@ -518,6 +522,118 @@ void main() {
           reason: 'the page under an opaque route is not painted');
     });
 
+    testWidgets('leaves out what is hidden in place', (tester) async {
+      // A Visibility that keeps its child's size, and a sliver at opacity
+      // 0, paint nothing without saying so in paintsChild.
+      final filled = TextEditingController(text: 'abc');
+      addTearDown(filled.dispose);
+      await tester.pumpWidget(_app(Scaffold(
+        body: Column(children: [
+          const Visibility.maintain(visible: false, child: Text('kept size')),
+          const Visibility(
+            visible: false,
+            maintainSize: true,
+            maintainAnimation: true,
+            maintainState: true,
+            child: Text('4242 4242'),
+          ),
+          const Visibility.maintain(child: Text('shown in place')),
+          // Flutter hides a filled field's placeholder this way.
+          CupertinoTextField(controller: filled, placeholder: 'Search'),
+          const Expanded(
+            child: CustomScrollView(slivers: [
+              SliverOpacity(
+                opacity: 0,
+                sliver: SliverToBoxAdapter(child: Text('sliver hidden')),
+              ),
+              SliverVisibility.maintain(
+                visible: false,
+                sliver: SliverToBoxAdapter(child: Text('sliver kept size')),
+              ),
+              SliverOpacity(
+                opacity: 0.5,
+                sliver: SliverToBoxAdapter(child: Text('sliver faded')),
+              ),
+              SliverVisibility.maintain(
+                sliver: SliverToBoxAdapter(child: Text('sliver shown')),
+              ),
+            ]),
+          ),
+        ]),
+        // And a navigation bar's labels when both kinds are off.
+        bottomNavigationBar: BottomNavigationBar(
+          showSelectedLabels: false,
+          showUnselectedLabels: false,
+          items: const [
+            BottomNavigationBarItem(icon: Icon(Icons.home), label: 'Home tab'),
+            BottomNavigationBarItem(icon: Icon(Icons.person), label: 'Me tab'),
+          ],
+        ),
+      )));
+      final text =
+          allText(_capture(WireframeCapture()..maskAllInputs = false));
+      expect(text, contains('shown in place'));
+      expect(text, contains('abc'));
+      expect(text, contains('sliver faded'));
+      expect(text, contains('sliver shown'));
+      for (final hidden in [
+        'kept size',
+        '4242 4242',
+        'Search',
+        'sliver hidden',
+        'sliver kept size',
+        'Home tab',
+        'Me tab',
+      ]) {
+        expect(text, isNot(contains(hidden)), reason: hidden);
+      }
+    });
+
+    testWidgets('a zoom page transition is not a blank screen', (tester) async {
+      // The default on Linux and Windows: each route is drawn from a
+      // snapshot while it animates.
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(RepaintBoundary(
+        key: _rootKey,
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          navigatorKey: nav,
+          theme: ThemeData(
+            pageTransitionsTheme: PageTransitionsTheme(builders: {
+              for (final platform in TargetPlatform.values)
+                platform: const ZoomPageTransitionsBuilder(),
+            }),
+          ),
+          home: const Scaffold(body: Text('home')),
+        ),
+      ));
+      expect(allText(_capture(WireframeCapture())), contains('home'));
+      nav.currentState!.push(MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('product'))));
+      await tester.pump();
+      for (var ms = 50; ms < 300; ms += 50) {
+        await tester.pump(const Duration(milliseconds: 50));
+        final text = allText(_capture(WireframeCapture()));
+        expect(text, anyOf(contains('home'), contains('product')),
+            reason: '$ms ms into the push');
+      }
+      await tester.pumpAndSettle();
+      final settled = allText(_capture(WireframeCapture()));
+      expect(settled, contains('product'));
+      expect(settled, isNot(contains('home')));
+
+      nav.currentState!.pop();
+      await tester.pump();
+      for (var ms = 50; ms < 300; ms += 50) {
+        await tester.pump(const Duration(milliseconds: 50));
+        final text = allText(_capture(WireframeCapture()));
+        expect(text, anyOf(contains('home'), contains('product')),
+            reason: '$ms ms into the pop');
+      }
+      await tester.pumpAndSettle();
+      expect(allText(_capture(WireframeCapture())), contains('home'));
+    });
+
     testWidgets('a dialog shows over the page', (tester) async {
       await tester.pumpWidget(_app(Builder(
         builder: (context) => Scaffold(
@@ -574,6 +690,81 @@ void main() {
       screen = _capture(capture);
       expect(allText(screen), contains('typed text'));
       expect(allText(screen), isNot(contains('hunter2')));
+    });
+
+    testWidgets('maskAllInputs masks a read-only field; SelectableText is shown',
+        (tester) async {
+      final birth = TextEditingController(text: '1990-01-01');
+      final iban = TextEditingController(text: 'DE89 3704');
+      addTearDown(birth.dispose);
+      addTearDown(iban.dispose);
+      await tester.pumpWidget(_app(Scaffold(
+        body: Column(children: [
+          // Filled by a date picker, a keypad of the app's own, a sheet.
+          TextField(readOnly: true, controller: birth),
+          CupertinoTextField(readOnly: true, controller: iban),
+          TextFormField(readOnly: true, initialValue: '4111 1111'),
+          const SelectableText('Read-only words'),
+        ]),
+      )));
+      final capture = WireframeCapture();
+      var text = allText(_capture(capture));
+      expect(text, contains('Read-only words'));
+      for (final value in ['1990-01-01', 'DE89 3704', '4111 1111']) {
+        expect(text, isNot(contains(value)), reason: value);
+      }
+      expect(text, contains('**********'));
+      // The same rule for a video's mask regions.
+      final regions = maskRegionsIn(_rootKey.currentContext!,
+          maskAllInputs: true);
+      expect(
+          [for (final region in regions) region.rect],
+          unorderedEquals([
+            for (final value in ['1990-01-01', 'DE89 3704', '4111 1111'])
+              tester.getRect(find.byWidgetPredicate((w) =>
+                  w is EditableText && w.controller.text == value)),
+          ]));
+
+      capture.maskAllInputs = false;
+      text = allText(_capture(capture));
+      expect(text, contains('1990-01-01'));
+      expect(maskRegionsIn(_rootKey.currentContext!), isEmpty);
+    });
+
+    testWidgets('a mask inside a Hero flies with it', (tester) async {
+      // The shuttle of a flight is the destination hero's child, built in
+      // the Navigator's overlay: a mask inside the Hero is part of it.
+      Widget page(String title, {double top = 0}) => Scaffold(
+            body: Column(children: [
+              SizedBox(height: top),
+              Text(title),
+              const Hero(
+                  tag: 'h', child: TracewayMask(child: Text('Jane Doe'))),
+            ]),
+          );
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(RepaintBoundary(
+        key: _rootKey,
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          navigatorKey: nav,
+          home: page('list'),
+        ),
+      ));
+      nav.currentState!.push(
+          MaterialPageRoute<void>(builder: (_) => page('detail', top: 300)));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      // In flight: both heroes are placeholders, only the shuttle shows it.
+      final shuttle = tester.getRect(find.text('Jane Doe'));
+      final text = allText(_capture(WireframeCapture()));
+      expect(text, isNot(contains('Jane Doe')));
+      expect(text, contains('**** ***'));
+      expect(
+          maskRegionsIn(_rootKey.currentContext!)
+              .any((region) => region.rect == shuttle),
+          isTrue);
+      await tester.pumpAndSettle();
     });
 
     testWidgets('a marker key masks like TracewayMask', (tester) async {

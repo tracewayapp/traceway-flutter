@@ -345,6 +345,32 @@ void main() {
           h.client.currentSessionId);
     });
 
+    test('a span ended twice is exported once', () async {
+      final h = await startHarness(options: streaming);
+      final tracer = Traceway.tracer!;
+      // `end()` in a catch and in a finally.
+      final twice = tracer.startSpan('ended-twice');
+      twice.end();
+      twice.end();
+      // startActiveSpan ends its span itself; the callback does too.
+      tracer.startActiveSpan(
+          name: 'active',
+          fn: (span) {
+            span.end();
+            return 0;
+          });
+      await tracer.startActiveSpanAsync(
+          name: 'active-async',
+          fn: (span) async {
+            span.end();
+          });
+      await h.client.flush();
+      final names = [for (final span in h.spans.spans) span.name];
+      for (final name in ['ended-twice', 'active', 'active-async']) {
+        expect(names.where((n) => n == name), hasLength(1), reason: name);
+      }
+    });
+
     test('is not the app\'s OpenTelemetry, and leaves it alone', () async {
       final h = await startHarness(options: streaming);
       // The app sets its own OpenTelemetry up after Traceway started (the

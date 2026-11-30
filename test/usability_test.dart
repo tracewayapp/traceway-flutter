@@ -433,6 +433,34 @@ void main() {
       expect(pubspec, contains("flutter: '>=3.38.1'"));
     });
 
+    test('every release path resolves the packages the root analysis covers',
+        () {
+      // `flutter analyze` at the root reads every package under it, and one
+      // without its own dependencies is full of unresolved imports.
+      final packages = [
+        for (final parent in ['packages', 'fieldtest'])
+          for (final dir in Directory(parent).listSync().whereType<Directory>())
+            if (File('${dir.path}/pubspec.yaml').existsSync())
+              dir.path.replaceAll(r'\', '/'),
+      ];
+      expect(packages, hasLength(greaterThanOrEqualTo(4)));
+      final shared = File('tool/pub_get_all.sh');
+      expect(shared.existsSync(), isTrue, reason: 'tool/pub_get_all.sh');
+      for (final package in packages) {
+        expect(shared.readAsStringSync(), contains(package));
+      }
+      for (final path in [
+        '.github/workflows/test.yml',
+        '.github/workflows/release.yml',
+        '.github/workflows/release-beta.yml',
+        'publish.sh',
+      ]) {
+        final text = File(path).readAsStringSync();
+        expect(text, contains('flutter analyze'), reason: path);
+        expect(text, contains('bash tool/pub_get_all.sh'), reason: path);
+      }
+    });
+
     test('publish.sh turns the unreleased heading into the release, without '
         'a second heading', () async {
       final dir = Directory.systemTemp.createTempSync('traceway_publish');

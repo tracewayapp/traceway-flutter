@@ -495,7 +495,7 @@ The marker takes the place of the widget's own key and is never reported as its 
 
 Each wireframe clip or streamed segment allows 128 KiB of inline raster data URLs, including repeats in snapshots and mutations. Larger segments use layout-only image and icon placeholders throughout. The next segment starts with a fresh allowance. This limit applies to wireframe replay.
 
-In a [wireframe](#wireframe) a blank mask is a box of its color and nothing inside it is recorded; a blur mask keeps the layout but replaces its text with `*` and its images with placeholders. Text typed into fields is replaced with `*` unless remote settings set `replay.maskAllInputs: false`; obscured fields always are. Turning `maskAllInputs` on drops the frames recorded without it and the clips not yet uploaded. In a video the same setting pixelates the text area of every field the user types into, like a blur mask; password fields always receive an opaque mask, including the last character shown while typing. Read-only, non-password fields keep their displayed text. Enabling input masking discards older video frames, clips still encoding and clips waiting to be uploaded.
+In a [wireframe](#wireframe) a blank mask is a box of its color and nothing inside it is recorded; a blur mask keeps the layout but replaces its text with `*` and its images with placeholders. The text of every field, read-only ones too, is replaced with `*` unless remote settings set `replay.maskAllInputs: false`; obscured fields always are. Turning `maskAllInputs` on drops the frames recorded without it and the clips not yet uploaded. In a video the same setting pixelates the text area of every field, like a blur mask; password fields always receive an opaque mask, including the last character shown while typing. A `SelectableText` is text the app shows, not a field, and keeps its text. Enabling input masking discards older video frames, clips still encoding and clips waiting to be uploaded.
 
 The mask covers the widget where it is in each recorded frame: its place is read from the render tree when the frame is captured, so it stays on the widget while that scrolls in a list, animates or is transformed.
 
@@ -569,7 +569,7 @@ The SDK measures the app on the device and uploads the numbers as OTLP metrics: 
 | `app.screen.ttfd` (`screen`) | Time to full display: from the navigation until the app calls `Traceway.reportFullyDisplayed()` |
 | `app.frames.slow`, `app.frames.frozen` (with `.total`, by `screen`) | From the engine's frame timings: slow when the UI or raster thread took longer than the display's frame budget, frozen at 700 ms or more |
 | `app.hang`, `app.hang.duration` | The UI isolate ran no timer for 2 s (`appHangThresholdMs`) or more while the app was in the foreground; `captureAppHangs: false` turns it off. Not in debug builds, where a breakpoint or a hot reload looks the same, unless `reportHangsInDebug: true`. Flutter reports hangs as this metric only: no stack can be taken from the blocked UI isolate, so there is no `AppHang` issue (the Android and iOS SDKs report one, with the main thread's stack) |
-| `app.crash` | Errors nothing caught (`FlutterError.onError`, `PlatformDispatcher.onError`, the `Traceway.run` zone). They do not end a Flutter app, so the dashboard calls them unhandled errors |
+| `app.crash` | Errors nothing caught (`FlutterError.onError`, `PlatformDispatcher.onError`, the `Traceway.run` zone). They do not end a Flutter app, so the dashboard calls them unhandled errors. One that matches `ignoreErrors` or that `beforeCapture` drops is not counted |
 | `app.session`, `app.user`, `app.user.affected` (`issue`) | Sessions; users counted once a day per installation, and once a day per problem they met (crash, hang, slow start, frozen frames, failed request), so no id leaves the device |
 | `app.memory.peak` | The process's peak RSS, once per session |
 | `app.request.duration`, `app.request.bytes`, `app.request.failed` (`host`) | Every HTTP request the SDK records |
@@ -803,6 +803,8 @@ never answers.
 | macOS | Yes | Wireframe; video with `traceway_video` |
 | Linux, Windows | Yes | Wireframe (no video encoder: video falls back to it) |
 | Web | No | No |
+
+**Desktop.** On Linux, macOS and Windows Flutter never reports an app as paused: what the SDK does when a phone app goes to the background (the metrics upload, the breadcrumb buffer saved to disk, the queue sent, the replay segment that ends with the app away) it does when the window is hidden or minimized.
 
 **Flutter web.** This SDK does not support Flutter web: it relies on dart:io (`HttpOverrides`, `Platform`, files on disk), which does not exist in a browser, and `TracewayHttpClient` is part of it. In a web build `Traceway.run` prints one line and runs the app without the SDK. For web apps, use the [`@tracewayapp/frontend`](https://docs.tracewayapp.com/client/js-sdk?sdk=js-generic) JS SDK, which captures errors and records `fetch` and `XMLHttpRequest` calls automatically; those are what Dart's HTTP clients use in a web build.
 

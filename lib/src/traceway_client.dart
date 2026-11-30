@@ -1057,8 +1057,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   void _captureException(
     Object error,
     StackTrace? stackTrace,
-    Map<String, String>? attributes,
-  ) {
+    Map<String, String>? attributes, {
+    bool unhandled = false,
+  }) {
     _hintNoScreen();
     final attrs = <String, Object>{..._screenContext(), ...?attributes};
     final message = safeToString(error);
@@ -1070,6 +1071,11 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       attributes: Map.unmodifiable(attrs),
     ))) {
       return;
+    }
+    // An error the app does not want reported (`ignoreErrors`: a dropped
+    // connection, or one `beforeCapture` drops) is not a crash either.
+    if (unhandled && _options.captureMetrics) {
+      guarded('crash count', _metrics.crash);
     }
     final raw = stackTrace == null ? null : safeToString(stackTrace);
     final obfuscated = raw != null && isNonSymbolicTrace(raw);
@@ -1097,16 +1103,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
 
   /// An error nothing in the app caught: reported like [captureException]
   /// and counted as an unhandled error (`app.crash`).
-  void captureUnhandledException(Object error, [StackTrace? stackTrace]) {
-    // An ignored error (a dropped connection) is not a crash either.
-    guarded('crash count', () {
-      if (_options.captureMetrics &&
-          !_ignored('${error.runtimeType}: ${safeToString(error)}')) {
-        _metrics.crash();
-      }
-    });
-    captureException(error, stackTrace);
-  }
+  void captureUnhandledException(Object error, [StackTrace? stackTrace]) =>
+      guarded('captureException',
+          () => _captureException(error, stackTrace, null, unhandled: true));
 
   void captureMessage(String message, [Map<String, String>? attributes]) =>
       guarded('captureMessage', () => _captureMessage(message, attributes));
@@ -2211,6 +2210,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       guarded('session end', () {
         final session = _sessions?.current;
         if (session != null) {
+          // A streaming session uploads its last segment, as when it ends
+          // on its own; the flush below waits for it.
+          guarded('replay session', () => _replay.finish(session.id));
           _emitSessionEnd(session, DateTime.now().millisecondsSinceEpoch);
         }
         // The session may go on after a restart: its memory is observed
@@ -2770,6 +2772,11 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
 
   /// Uploads what the last run left in the buffer for this session, within
   /// the window, through the outbox so a failed upload is retried.
+  ///
+  /// They are taken now and queued once the record whose trigger flushed
+  /// them was sent, in the same turn: the queue sends its batches oldest
+  /// first, and an issue written after its breadcrumbs left after them,
+  /// when the server may already have spent what it admits per client.
   void _flushRestored(int sinceMs, Set<String>? signals, int untilMs) {
     final persisted = _persisted;
     final outbox = _outbox;
@@ -2778,20 +2785,29 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
         persisted.take(sinceMs, signals, untilMs, _control.canExport);
     if (bodies.isEmpty) return;
     final traceway = _splitsLogs ? _tracewayOutbox : null;
-    bodies.forEach((kind, requests) {
-      for (final body in requests) {
-        if (kind != 'logs' || traceway == null) {
-          outbox.add(kind, body);
-          continue;
+    void queue() {
+      bodies.forEach((kind, requests) {
+        for (final body in requests) {
+          if (kind != 'logs' || traceway == null) {
+            outbox.add(kind, body);
+            continue;
+          }
+          final (own, rest) = splitLogsRequest(body);
+          if (own != null) traceway.add(kind, own);
+          if (rest != null) outbox.add(kind, rest);
         }
-        final (own, rest) = splitLogsRequest(body);
-        if (own != null) traceway.add(kind, own);
-        if (rest != null) outbox.add(kind, rest);
+      });
+      unawaited(guardedAsync('outbox drain', outbox.drain));
+      if (traceway != null) {
+        unawaited(guardedAsync('outbox drain', traceway.drain));
       }
-    });
-    unawaited(guardedAsync('outbox drain', outbox.drain));
-    if (traceway != null) {
-      unawaited(guardedAsync('outbox drain', traceway.drain));
+    }
+
+    final router = _router;
+    if (router == null) {
+      queue();
+    } else {
+      router.afterSend(queue);
     }
   }
 
@@ -3148,6 +3164,16 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     unawaited(guardedAsync('spans flush', () => _spanSink?.forceFlush()));
   }
 
+  /// Whether a hidden app has left: on Linux, macOS and Windows Flutter
+  /// only ever says inactive (the window lost the focus) and hidden (it is
+  /// minimized, or on a desktop that is not shown), never paused or
+  /// detached, so what a phone does when it is paused is done when the
+  /// window is hidden. On a phone hidden is a step on the way to paused.
+  static bool get _leavesWhenHidden =>
+      defaultTargetPlatform == TargetPlatform.linux ||
+      defaultTargetPlatform == TargetPlatform.macOS ||
+      defaultTargetPlatform == TargetPlatform.windows;
+
   /// Each step on its own: what fails in one (a recorder, a disk) leaves
   /// the others, and the app's other observers, unaffected.
   @override
@@ -3171,7 +3197,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       // told it is paused, so the session is stored now too.
       _leaveForeground();
     } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.detached) {
+        state == AppLifecycleState.detached ||
+        (state == AppLifecycleState.hidden && _leavesWhenHidden)) {
       guarded('replay pause', _replay.onPaused);
       // The session and its memory peak are stored before the metrics are
       // sent: the process may not live to see the answer.

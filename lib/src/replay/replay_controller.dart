@@ -16,7 +16,8 @@ import 'replay_source.dart';
 /// - `stream` (a capture or trigger that asks for replay, or a rule) uploads
 ///   the session as consecutive segments, one every [segmentMs]; after the
 ///   first, a window in which a wireframe recorder captured nothing new (a
-///   screen that stayed as it was) uploads none.
+///   screen that stayed as it was) uploads none. The app leaving is
+///   something new: the segment cut on the way out ends with it away.
 ///
 /// The session's segments never overlap: each starts where the previous one
 /// uploaded for the session ended, so the dashboard plays them in a row.
@@ -103,10 +104,20 @@ class ReplayController {
         mode == Mode.stream && !sessionSampled ? Mode.buffer : mode;
     final previous = _mode;
     if (previous == Mode.stream && effective != Mode.stream) {
-      // What was recorded since the last segment still belongs to the
-      // session that was streaming.
-      _cutSegment();
+      if (_sessionStarting) {
+        // A session that starts outside the sample streamed only for the
+        // moment between its start and this call, with the mode of the
+        // session before it, which uploaded its last segment when it
+        // ended: nothing of this one is uploaded, and it buffers as if it
+        // had begun that way.
+        _sessionCursor = null;
+      } else {
+        // What was recorded since the last segment still belongs to the
+        // session that was streaming.
+        _cutSegment();
+      }
     }
+    _sessionStarting = false;
     _mode = effective;
     if (effective == Mode.stream && previous != Mode.stream) {
       final now = _now();
@@ -181,7 +192,13 @@ class ReplayController {
     if (session == null && !hasException) return false;
     var from = since;
     final cursor = _sessionCursor;
-    if (session != null && cursor != null && cursor.isAfter(from)) {
+    // (A cursor later than now: the wall clock was set back since. The
+    // window is the lookback then, not empty until the clock has caught
+    // up.)
+    if (session != null &&
+        cursor != null &&
+        cursor.isAfter(from) &&
+        !cursor.isAfter(until)) {
       from = cursor;
     }
     var clipped = false;
@@ -209,13 +226,19 @@ class ReplayController {
   /// A [timed] cut waits while an earlier clip is still encoding: on a
   /// device too slow to keep up the next segment covers more instead of
   /// clips piling up in memory, and frames the ring buffer drops meanwhile
-  /// are lost.
-  void _cutSegment({String? session, bool timed = false}) {
+  /// are lost. [throughNow]: the window takes in what is stamped this very
+  /// millisecond (the away frame of the app leaving), which a window ending
+  /// now leaves to the next one.
+  void _cutSegment(
+      {String? session, bool timed = false, bool throughNow = false}) {
     final source = _source;
     final id = session ?? sessionId();
     if (source == null || id == null || _mode != Mode.stream) return;
     if (timed && _encodings.isNotEmpty) return;
-    final until = _now();
+    final Object recorder = source;
+    final until = throughNow
+        ? _now().add(const Duration(milliseconds: 1))
+        : _now();
     final since = _sessionCursor ??
         until.subtract(Duration(milliseconds: segmentMs));
     _sessionCursor = until;
@@ -227,7 +250,6 @@ class ReplayController {
     // again, as the browser SDK sends nothing for an idle page. The next
     // segment starts with the whole screen, as every segment does, so it
     // plays on its own after the gap.
-    final Object recorder = source;
     if (_streamed &&
         recorder is ChangeSource &&
         !guardedOr('replay changes', true,
@@ -322,10 +344,24 @@ class ReplayController {
     _sessionCursor = null;
   }
 
+  /// The SDK is shutting down: a streaming session uploads what it
+  /// recorded since its last segment, and the timer cuts no other while
+  /// that one is sent. [drain] waits for it; [stop] follows.
+  void finish(String sessionId) {
+    _cutSegment(session: sessionId);
+    _stopTimer();
+  }
+
+  /// A session started. The client applies the mode for it next: until
+  /// then the mode is the one the session before it had.
   void onSessionStart() {
     _sessionCursor = _mode == Mode.stream ? _now() : null;
     _streamed = false;
+    _sessionStarting = true;
   }
+
+  /// Whether a session started and [apply] has not been called for it yet.
+  bool _sessionStarting = false;
 
   /// The app is leaving the foreground: a streaming session cuts its
   /// segment now, while the platform encoder still works. Inactive comes
@@ -336,12 +372,18 @@ class ReplayController {
     _cutSegment();
   }
 
-  /// The app went to the background and may be killed there: a streaming
-  /// session uploads what it has. After [onInactive] nothing new was
-  /// captured, and nothing is encoded.
+  /// The app went to the background and may be killed there (on a desktop:
+  /// its window is hidden): a streaming session uploads what it has, ending
+  /// with the app away. The recorder is told first, so the segment ends
+  /// with the away frame whichever of the two hears of the background
+  /// first. A recorder that records no such thing captured nothing since
+  /// [onInactive], and nothing is encoded.
   void onPaused() {
     _away = true;
-    _cutSegment();
+    final Object? recorder = _source;
+    final left = recorder is ChangeSource &&
+        guardedOr('replay away', false, recorder.appLeft);
+    _cutSegment(throughNow: left);
   }
 
   /// The app is back: the clips that failed to encode while it was away are

@@ -900,6 +900,27 @@ void main() {
       await TracewayClient.resetForTest();
     });
 
+    test('an unhandled error beforeCapture drops is not counted as a crash',
+        () async {
+      final h = await startHarness(
+          options: TracewayOptions(
+        remoteConfig: false,
+        beforeCapture: (captured) => !captured.message.contains('drop me'),
+      ));
+      h.client.captureUnhandledException(StateError('drop me'));
+      h.client.captureUnhandledException(StateError('drop me too'));
+      h.client.captureUnhandledException(StateError('kept'));
+      await h.client.flush();
+      final decoded = Decoded([
+        for (final post in h.requestsTo('/api/otel/v1/metrics'))
+          proto.ExportMetricsServiceRequest.fromBuffer(otlpBody(post)),
+      ]);
+      expect(h.named('exception'), hasLength(1));
+      expect(decoded.sums['app.crash'], 1,
+          reason: 'the errors the app said not to report are not crashes');
+      await TracewayClient.resetForTest();
+    });
+
     test(
         'a session that ended while the app was not running reports its peak memory',
         () async {

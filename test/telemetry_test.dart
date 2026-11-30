@@ -171,6 +171,31 @@ void main() {
           ['issue', 'breadcrumb', 'breadcrumb', 'breadcrumb']);
     });
 
+    test('after a restart: before the breadcrumbs restored from disk',
+        () async {
+      final dir = Directory.systemTemp.createTempSync('traceway_order');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      var client = await start(Wire(), options, dir: dir);
+      for (var i = 0; i < 3; i++) {
+        client.recordLog('breadcrumb $i');
+      }
+      // The buffer is saved, and the next start of the session restores it.
+      await client.flush();
+      expect(File('${dir.path}/buffer.json').existsSync(), isTrue);
+      await TracewayClient.resetForTest();
+
+      final wire = Wire()..delay = const Duration(milliseconds: 5);
+      client = await start(wire, options, dir: dir);
+      await client.flush();
+      final before = wire.requests.length;
+      client.captureException(StateError('boom'));
+      // Nothing left before the issue was on disk.
+      expect(wire.requests, hasLength(before));
+      await client.flush();
+      expect(received(wire),
+          ['issue', 'breadcrumb', 'breadcrumb', 'breadcrumb']);
+    });
+
     test('without a disk: it leads the first flushed request', () async {
       final wire = Wire();
       final client = await start(wire, options);

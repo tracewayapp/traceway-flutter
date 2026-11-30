@@ -375,7 +375,35 @@ class WireframeRecorder
   @visibleForTesting
   void addFrameForTest(WireframeFrame frame) => _push(frame);
 
+  /// The wall clock was set back (by the user, or a time sync) when the
+  /// newest thing recorded is stamped after [now]: by the clock it is still
+  /// to come, and the frames after it would be stamped before it. A clip
+  /// finds its frames by their stamps, in the order recorded, so it would
+  /// show a screen from long ago, or nothing, until the clock had caught
+  /// up. Everything recorded is moved back by as much, which keeps its
+  /// order and the time between its parts.
+  void _followClock(DateTime now) {
+    var newest = _frames.isEmpty ? null : _frames.last.timestamp;
+    if (_pointers.isNotEmpty &&
+        (newest == null || _pointers.last.timestamp.isAfter(newest))) {
+      newest = _pointers.last.timestamp;
+    }
+    if (newest == null || !newest.isAfter(now)) return;
+    final back = newest.difference(now);
+    for (var i = 0; i < _frames.length; i++) {
+      final f = _frames[i];
+      _frames[i] = WireframeFrame(f.screen, f.size, f.timestamp.subtract(back),
+          href: f.href, nodes: f.nodes);
+    }
+    for (var i = 0; i < _pointers.length; i++) {
+      final p = _pointers[i];
+      _pointers[i] = WireframePointer(
+          p.kind, p.position, p.timestamp.subtract(back), p.touch);
+    }
+  }
+
   void _push(WireframeFrame frame) {
+    _followClock(frame.timestamp);
     final last = _frames.isEmpty ? null : _frames.last;
     if (last != null &&
         identical(last.screen, frame.screen) &&
@@ -387,12 +415,30 @@ class WireframeRecorder
   }
 
   /// Nothing is on screen from now on: the app went to the background or
-  /// the recorder stopped.
-  void _pushBlank() {
-    if (_frames.isEmpty || _frames.last.screen == null) return;
+  /// the recorder stopped. True when the away frame was added: none is
+  /// while one is the last.
+  bool _pushBlank() {
+    if (_frames.isEmpty || _frames.last.screen == null) return false;
+    final now = _now();
+    _followClock(now);
     final last = _frames.last;
-    _frames.add(WireframeFrame(null, last.size, _now(), href: last.href));
+    _frames.add(WireframeFrame(null, last.size, now, href: last.href));
     if (_frames.length > _maxFrames) _frames.removeAt(0);
+    return true;
+  }
+
+  /// The client heard that the app left, before or after this recorder's
+  /// own observer did. True when the away frame is stamped now: added by
+  /// this call, or just before it by [didChangeAppLifecycleState].
+  @override
+  bool appLeft() {
+    if (!_running) return false;
+    if (_pushBlank()) return true;
+    final now = _now();
+    _followClock(now);
+    return _frames.isNotEmpty &&
+        _frames.last.screen == null &&
+        !_frames.last.timestamp.isBefore(now);
   }
 
   // ---- pointers -----------------------------------------------------------
@@ -436,6 +482,7 @@ class WireframeRecorder
     if (!_running || _paused) return;
     // A touch changes what the screen shows.
     markDirty();
+    _followClock(pointer.timestamp);
     _pointers.add(pointer);
     if (_pointers.length > _maxPointers) {
       _pointers.removeRange(0, _pointers.length - _maxPointers);
@@ -446,25 +493,31 @@ class WireframeRecorder
 
   @override
   bool hasFrames({DateTime? since, DateTime? until}) {
+    _followClock(_now());
     if (since != null && until != null && !since.isBefore(until)) return false;
     if (since != null) {
       final at = _frameAtIn(_frames, since);
       if (at >= 0 && _frames[at].screen != null) return true;
     }
+    // The app leaving in the window is something to show too; the away
+    // frame carried over from before it is not.
     return _frames.any((f) =>
-        f.screen != null &&
+        (f.screen != null || since != null) &&
         (since == null || !f.timestamp.isBefore(since)) &&
         (until == null || f.timestamp.isBefore(until)));
   }
 
+  /// A frame in the window is a change of the screen or, without a screen,
+  /// the app leaving: a replay has to show that it left, also when the
+  /// screen it left was at rest.
   @override
-  bool hasChanges({required DateTime since, required DateTime until}) =>
-      _frames.any((f) =>
-          f.screen != null &&
-          !f.timestamp.isBefore(since) &&
-          f.timestamp.isBefore(until)) ||
-      _pointers.any((p) =>
-          !p.timestamp.isBefore(since) && p.timestamp.isBefore(until));
+  bool hasChanges({required DateTime since, required DateTime until}) {
+    _followClock(_now());
+    return _frames.any((f) =>
+            !f.timestamp.isBefore(since) && f.timestamp.isBefore(until)) ||
+        _pointers.any((p) =>
+            !p.timestamp.isBefore(since) && p.timestamp.isBefore(until));
+  }
 
   @override
   Future<SessionRecordingPayload?> captureRecording(
@@ -472,18 +525,24 @@ class WireframeRecorder
     DateTime? since,
     DateTime? until,
   }) async {
+    final now = _now();
+    _followClock(now);
     final frames = List.of(_frames);
-    final end = until ?? _now();
+    final end = until ?? now;
     var index = since == null ? -1 : _frameAtIn(frames, since);
     DateTime start;
     if (index >= 0 && frames[index].screen != null) {
       start = since!;
     } else {
+      // The app was away when the window starts, or nothing was recorded
+      // yet: the clip starts with the first thing recorded in the window,
+      // a screen or the app leaving (the away frame stamped where the
+      // window starts, right after a segment was cut).
       index = -1;
       for (var i = 0; i < frames.length; i++) {
         final f = frames[i];
-        if (f.screen == null) continue;
         if (since != null && f.timestamp.isBefore(since)) continue;
+        if (f.screen == null && since == null) continue;
         if (!f.timestamp.isBefore(end)) break;
         index = i;
         break;

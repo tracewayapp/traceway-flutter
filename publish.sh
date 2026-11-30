@@ -71,11 +71,11 @@ git add pubspec.yaml CHANGELOG.md lib/src/sdk_version.dart packages/traceway_vid
 git diff --cached --quiet || git commit -m "v$NEW_VERSION"
 
 # --- 7. Run analysis and tests ---
-# Both packages are resolved first: the analysis covers packages/ too.
+# Every package is resolved first: the analysis covers the add-on and the
+# field-test apps too.
 echo ""
 echo "Running analysis..."
-flutter pub get
-(cd packages/traceway_video && flutter pub get)
+bash tool/pub_get_all.sh
 flutter analyze --no-fatal-infos
 
 echo ""

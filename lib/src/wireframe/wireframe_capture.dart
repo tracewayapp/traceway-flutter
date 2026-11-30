@@ -353,6 +353,16 @@ class WireframeCapture {
       return;
     }
     final widget = element.widget;
+    // Hidden with its size kept: the render object under it skips its paint
+    // without saying so in paintsChild, so nothing below is on screen (a
+    // filled CupertinoTextField's placeholder, the labels of a navigation
+    // bar that shows none).
+    if ((widget is Visibility && !widget.visible && widget.maintainSize) ||
+        (widget is SliverVisibility &&
+            !widget.visible &&
+            widget.maintainSize)) {
+      return;
+    }
     var s = scope;
     final mask = maskModeOf(widget);
     if (mask is TracewayMaskBlank) {
@@ -365,6 +375,10 @@ class WireframeCapture {
     // A marker key can sit on any widget, so a blur mask still lets the
     // widget's own kind be read below.
     if (mask != null) s = s.copy(maskText: true, blockImages: true);
+    // Drawn from a picture of itself (a route during a zoom transition).
+    if (widget is SnapshotWidget && widget.controller.allowSnapshotting) {
+      s = s.copy(snapshot: true);
+    }
     if (widget is Icon) {
       s = s.copy(hint: const _IconHint());
     } else if (widget is Image) {
@@ -485,9 +499,12 @@ class WireframeCapture {
     }
     if (t.isDegenerate) return;
 
-    if (ro.isRepaintBoundary && !identical(ro, _root)) {
+    if (ro.isRepaintBoundary && !identical(ro, _root) && !s.snapshot) {
       // A repaint boundary that was left out of the last frame (a route
       // under an opaque one, an inactive tab) has no layer in the tree.
+      // Nor has one under a SnapshotWidget that draws a picture of its
+      // child, which is on screen all the same: both routes of a zoom page
+      // transition, for as long as it runs.
       // ignore: invalid_use_of_protected_member
       final layer = ro.layer;
       if (layer == null || !layer.attached) return;
@@ -570,6 +587,11 @@ class WireframeCapture {
     if (ro is RenderSliver) {
       final geometry = ro.geometry;
       if (geometry == null || !geometry.visible) return;
+      // At opacity 0 it paints nothing, and does not say so in paintsChild.
+      if (ro is RenderSliverOpacity &&
+          ui.Color.getAlphaFromOpacity(ro.opacity) == 0) {
+        return;
+      }
       _visitChildren(element, s.copy(ro: ro, transform: t));
       return;
     }
@@ -972,8 +994,8 @@ class WireframeCapture {
     var text = span?.toPlainText(includeSemanticsLabels: false) ?? '';
     if (ro.obscureText) {
       text = ro.obscuringCharacter * text.characters.length;
-    } else if ((maskAllInputs && !ro.readOnly) || s.maskText) {
-      // Read-only text (SelectableText) is shown, not typed.
+    } else if (s.maskText || (maskAllInputs && isMaskedInput(element, ro))) {
+      // A SelectableText is shown, not a field; a read-only field is one.
       text = _mask(text, true);
     }
     final css = _textCss(base, ro.preferredLineHeight, ro.textScaler,
@@ -1808,6 +1830,7 @@ class _Scope {
     required this.clip,
     this.maskText = false,
     this.blockImages = false,
+    this.snapshot = false,
     this.hint,
     this.image,
   });
@@ -1826,6 +1849,10 @@ class _Scope {
   final Rect clip;
   final bool maskText;
   final bool blockImages;
+
+  /// Under a [SnapshotWidget] that paints its child into a picture: the
+  /// repaint boundaries below have no layer in the tree, painted or not.
+  final bool snapshot;
   final _Hint? hint;
   final ImageProvider? image;
 
@@ -1837,6 +1864,7 @@ class _Scope {
     Rect? clip,
     bool? maskText,
     bool? blockImages,
+    bool? snapshot,
     _Hint? hint,
     ImageProvider? image,
   }) =>
@@ -1848,6 +1876,7 @@ class _Scope {
         clip: clip ?? this.clip,
         maskText: maskText ?? this.maskText,
         blockImages: blockImages ?? this.blockImages,
+        snapshot: snapshot ?? this.snapshot,
         hint: hint ?? this.hint,
         image: image ?? this.image,
       );

@@ -1,3 +1,6 @@
+// The SDK supports Flutter releases from before material_ui existed.
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart' show SelectableText;
 import 'package:flutter/rendering.dart' show RenderEditable, RenderSliver;
 import 'package:flutter/widgets.dart';
 
@@ -55,10 +58,19 @@ bool isMask(Widget widget) => maskModeOf(widget) != null;
 bool isMaskMarker(Key? key) =>
     key is ValueKey && (key.value == _maskMarker || key.value == _blankMarker);
 
+/// Whether `maskAllInputs` masks the editable at [element]: a field the
+/// user types into, or a read-only one, which the app fills another way (a
+/// date picker, a keypad of its own, a selection sheet) with what the user
+/// entered all the same. A [SelectableText] is read-only text the app
+/// shows, and stays readable.
+bool isMaskedInput(Element element, RenderEditable editable) =>
+    !editable.readOnly ||
+    element.findAncestorWidgetOfExactType<SelectableText>() == null;
+
 /// Where every mask under [root] is right now, in the coordinates of the
 /// render box [root] paints into: [TracewayMask] widgets and widgets with a
-/// marker key, obscured fields (blanked), and with [maskAllInputs] every field the
-/// user types into (blurred). Read from the render tree when a frame is
+/// marker key, obscured fields (blanked), and with [maskAllInputs] every
+/// field, read-only ones too (blurred; a `SelectableText` is not a field). Read from the render tree when a frame is
 /// captured, so a mask stays on its widget while that scrolls, animates or
 /// is transformed: the rectangle is the bounds of the widget as it was last
 /// painted, and for a mask on a sliver the part of the viewport the sliver
@@ -103,7 +115,7 @@ List<MaskRegion> maskRegionsIn(BuildContext root,
       if (editable.obscureText) {
         // A mobile password field can briefly paint the last typed character.
         add(editable, const TracewayMaskBlank());
-      } else if (maskAllInputs && !editable.readOnly) {
+      } else if (maskAllInputs && isMaskedInput(element, editable)) {
         add(editable, const TracewayMaskBlur());
       }
     }
