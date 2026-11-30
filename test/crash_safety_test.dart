@@ -1191,7 +1191,10 @@ class _ThrowingBudget implements ImageBudget {
   bool hasRoom(String? sessionId) => throw StateError('hasRoom');
 
   @override
-  bool admit(String? sessionId, int bytes) => throw StateError('admit');
+  int room(String? sessionId) => throw StateError('room');
+
+  @override
+  Set<int> charged(String? sessionId) => throw StateError('charged');
 }
 
 /// An image provider that hands out [picture] at once.

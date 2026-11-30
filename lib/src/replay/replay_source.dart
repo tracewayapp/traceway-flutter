@@ -66,11 +66,17 @@ class SessionRecordingPayload {
   /// stops showing (the start plus the video's duration).
   final DateTime? endedAt;
 
+  /// The pictures a wireframe recording inlines, by id with their encoded
+  /// bytes: counted against the session's image budget when the clip is
+  /// taken for upload. A video has none.
+  final Map<int, int> pictures;
+
   const SessionRecordingPayload({
     required this.clipId,
     this.events = const [],
     this.startedAt,
     this.endedAt,
     this.approxBytes,
+    this.pictures = const {},
   });
 }

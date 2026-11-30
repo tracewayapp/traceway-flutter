@@ -18,6 +18,12 @@ import 'traceway_mask_mode.dart';
 /// [TracewayMask] without wrapping it, and one keyed
 /// `ValueKey('traceway-blank')` like a blank one. Such a key is not
 /// reported as the widget's id.
+///
+/// What a widget inside a [TracewayMask] opens as a route that takes the
+/// opener's themes with it is masked the same way: the menu of a
+/// `DropdownButton` or a `PopupMenuButton`, and a `showDialog` or
+/// `showModalBottomSheet` called with a context inside the mask. A marker
+/// key masks its own subtree only.
 class TracewayMask extends StatelessWidget {
   final Widget child;
   final TracewayMaskMode mode;
@@ -29,7 +35,55 @@ class TracewayMask extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) => child;
+  Widget build(BuildContext context) {
+    // Nothing under a blank mask is recorded, so inside one that mode is
+    // the one a route takes along, whatever this mask says.
+    final around =
+        context.dependOnInheritedWidgetOfExactType<_MaskCarrier>()?.mode;
+    return _MaskCarrier(
+      mode: around is TracewayMaskBlank ? around : mode,
+      masks: false,
+      child: child,
+    );
+  }
+}
+
+/// Takes a mask into the routes opened from inside it. Such a route is
+/// built in the Navigator's overlay, outside the mask's subtree, but
+/// Flutter's menus, dialogs and bottom sheets copy every [InheritedTheme]
+/// around their opener (the closest of each type) around the route's
+/// content, through [wrap]; the copy of this one is the route's mask.
+class _MaskCarrier extends InheritedTheme {
+  const _MaskCarrier({
+    required this.mode,
+    required this.masks,
+    required super.child,
+  });
+
+  final TracewayMaskMode mode;
+
+  /// Whether this one is a mask itself, around a route's content. The one
+  /// a [TracewayMask] builds is not: that widget is the mask already.
+  final bool masks;
+
+  @override
+  Widget wrap(BuildContext context, Widget child) {
+    // Themes are also copied around a text field's selection handles,
+    // entries that fill the whole overlay and belong to no route: a mask
+    // on them would cover the screen. Only what the nearest overlay shows
+    // as a route's content is masked.
+    final route = ModalRoute.of(context);
+    final overlay = route?.navigator?.overlay;
+    if (overlay == null || !identical(overlay, Overlay.maybeOf(context))) {
+      return child;
+    }
+    return _MaskCarrier(mode: mode, masks: true, child: child);
+  }
+
+  // Read by the masks inside this one only.
+  @override
+  bool updateShouldNotify(_MaskCarrier oldWidget) =>
+      !identical(mode, oldWidget.mode);
 }
 
 @Deprecated('Use TracewayMask')
@@ -38,10 +92,11 @@ typedef TracewayPrivacyMask = TracewayMask;
 const _maskMarker = 'traceway-mask';
 const _blankMarker = 'traceway-blank';
 
-/// How [widget] is masked: by being a [TracewayMask] or by a marker key.
-/// Null when it is not a mask.
+/// How [widget] is masked: by being a [TracewayMask], the mask one put
+/// around a route it opened, or by a marker key. Null when it is not a mask.
 TracewayMaskMode? maskModeOf(Widget widget) {
   if (widget is TracewayMask) return widget.mode;
+  if (widget is _MaskCarrier) return widget.masks ? widget.mode : null;
   final key = widget.key;
   if (key is! ValueKey) return null;
   return switch (key.value) {

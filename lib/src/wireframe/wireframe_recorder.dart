@@ -393,7 +393,7 @@ class WireframeRecorder
     for (var i = 0; i < _frames.length; i++) {
       final f = _frames[i];
       _frames[i] = WireframeFrame(f.screen, f.size, f.timestamp.subtract(back),
-          href: f.href, nodes: f.nodes);
+          href: f.href, nodes: f.nodes, pictures: f.pictures);
     }
     for (var i = 0; i < _pointers.length; i++) {
       final p = _pointers[i];
@@ -555,6 +555,17 @@ class WireframeRecorder
         frames[last + 1].timestamp.isBefore(end)) {
       last++;
     }
+    // What the session may still upload of pictures, read now: the clip is
+    // assembled against it, on another isolate when it is large.
+    final budget = _images.budget;
+    int? imageRoom;
+    var charged = const <int>{};
+    if (budget != null) {
+      final session = guardedOr('image budget', null, () => budget.sessionId);
+      imageRoom = guardedOr('image budget', 0, () => budget.room(session));
+      charged = guardedOr(
+          'image budget', const <int>{}, () => budget.charged(session));
+    }
     final input = WireframeClipInput(
       frames: frames.sublist(index, last + 1),
       pointers: [
@@ -564,6 +575,8 @@ class WireframeRecorder
       start: start,
       end: end,
       fontStack: wireframeFontStack(defaultTargetPlatform),
+      imageRoom: imageRoom,
+      chargedPictures: charged,
     );
     final built = Stopwatch()..start();
     var nodes = 0;
@@ -589,6 +602,7 @@ class WireframeRecorder
     }
     built.stop();
     _lastClipIsolate = clip.isolate;
+    if (clip.omittedPictures > 0) WireframeImages.budgetUsedUp();
     if (debug) {
       final stats = _pacer.stats;
       print('Traceway: wireframe clip of ${clip.events.length} events, '
@@ -607,6 +621,7 @@ class WireframeRecorder
       startedAt: start,
       endedAt: end,
       approxBytes: clip.bytes,
+      pictures: clip.pictures,
     );
   }
 

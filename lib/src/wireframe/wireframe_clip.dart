@@ -36,6 +36,8 @@ class WireframeClipInput {
     required this.start,
     required this.end,
     required this.fontStack,
+    this.imageRoom,
+    this.chargedPictures = const {},
   });
 
   final List<WireframeFrame> frames;
@@ -46,11 +48,26 @@ class WireframeClipInput {
   /// The replay's font family list, read on the UI isolate (a test may
   /// override the target platform there).
   final String fontStack;
+
+  /// The session's image budget as it was when the clip was asked for: how
+  /// many bytes of pictures not counted yet the clip may carry (null
+  /// without a budget), and the ids of the pictures counted already. The
+  /// budget itself stays on the UI isolate; the clip says what it carried
+  /// ([WireframeClip.pictures]) and is counted when it is uploaded.
+  final int? imageRoom;
+  final Set<int> chargedPictures;
 }
 
 class WireframeClip {
-  WireframeClip(this.events, this.bytes, this.isolate);
+  WireframeClip(this.events, this.bytes, this.isolate,
+      {this.pictures = const {}, this.omittedPictures = 0});
   final List<Map<String, Object?>> events;
+
+  /// The pictures the events inline: picture id to encoded bytes.
+  final Map<int, int> pictures;
+
+  /// How many pictures the session's image budget left out.
+  final int omittedPictures;
 
   /// The size the events have as JSON, measured without encoding them.
   final int bytes;
@@ -104,9 +121,13 @@ WireframeClip assembleWireframeClip(WireframeClipInput input) {
 
   var previous = frames.first;
   snapshot(previous, start);
+  final pictures = {...previous.pictures};
   for (var i = 1; i < frames.length; i++) {
     final frame = frames[i];
     if (!frame.timestamp.isBefore(end)) break;
+    if (!identical(frame.pictures, previous.pictures)) {
+      pictures.addAll(frame.pictures);
+    }
     final before = previous.screen, after = frame.screen;
     // A Meta event only ever comes with a full snapshot: rrweb's player
     // seeks from the last Meta before the time it seeks to and takes the
@@ -129,7 +150,11 @@ WireframeClip assembleWireframeClip(WireframeClipInput input) {
     previous = frame;
   }
 
-  limitWireframeSegmentImages(screenEvents);
+  // The session's image budget first, then the segment's own limit, which
+  // takes every picture out: then the clip carries none.
+  final budgeted = budgetWireframeSegmentPictures(screenEvents, pictures,
+      room: input.imageRoom, charged: input.chargedPictures);
+  final cut = limitWireframeSegmentImages(screenEvents);
   final pointerEvents = <Map<String, Object?>>[];
   final moves = <WireframePointer>[];
   void flushMoves() {
@@ -169,7 +194,9 @@ WireframeClip assembleWireframeClip(WireframeClipInput input) {
   // Measured, not encoded: a clip with pictures carries their base64,
   // and the upload encodes it once, off the UI isolate.
   return WireframeClip(
-      events, approxJsonLength(events), Isolate.current.debugName);
+      events, approxJsonLength(events), Isolate.current.debugName,
+      pictures: cut ? const {} : budgeted.carried,
+      omittedPictures: budgeted.omitted);
 }
 
 List<Map<String, Object?>> _merge(

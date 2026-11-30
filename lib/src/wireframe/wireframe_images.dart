@@ -10,7 +10,9 @@ import '../guarded.dart';
 import 'vnode.dart';
 import 'wireframe_image_codec.dart';
 
-/// How much of its replay image budget a session has left.
+/// How much of its replay image budget a session has left. The budget
+/// counts the pictures that leave the device: making one costs nothing,
+/// and the clip that carries it is where it is counted.
 abstract interface class ImageBudget {
   /// The session pictures are counted against now.
   String? get sessionId;
@@ -18,9 +20,13 @@ abstract interface class ImageBudget {
   /// Whether [sessionId] may still record a picture.
   bool hasRoom(String? sessionId);
 
-  /// Counts [bytes] of encoded image data against [sessionId]; false when
-  /// they do not fit.
-  bool admit(String? sessionId, int bytes);
+  /// How many bytes of pictures not counted yet a clip of [sessionId] may
+  /// carry.
+  int room(String? sessionId);
+
+  /// The ids ([WireframePicture.id]) of the pictures counted against
+  /// [sessionId] already: a clip carries them again for nothing.
+  Set<int> charged(String? sessionId);
 }
 
 /// Encodes a picture's pixels; the default runs [encodeReplayPicture] in a
@@ -38,6 +44,12 @@ Future<EncodedPicture?> _encodeInIsolate(
 class WireframePicture {
   WireframePicture._(this.cls, this._source, this.key, this.addedAt);
 
+  static int _ids = 0;
+
+  /// Names the picture to the session's image budget: no other picture of
+  /// this run has it, whichever recorder made it.
+  final int id = ++_ids;
+
   final String cls;
   final WeakReference<ui.Image> _source;
 
@@ -48,13 +60,13 @@ class WireframePicture {
   /// `.im.p<N>{background:url(data:…) center/cover no-repeat}` once encoded.
   String? css;
 
-  /// Encoding failed, it was too big or over the budget: the image falls
-  /// back to its URL or the placeholder.
+  /// Encoding failed or it was too big: the image falls back to its URL or
+  /// the placeholder.
   bool failed = false;
 
-  /// Encoded bytes, counted against [session]'s budget.
+  /// Encoded bytes: what the picture costs the session's budget once a clip
+  /// that carries it is uploaded.
   int bytes = 0;
-  String? session;
 
   /// The style node that holds [css] in the replay.
   int? styleId;
@@ -82,8 +94,10 @@ class WireframePicture {
 /// size is one picture however many images show it.
 ///
 /// At most [maxPictures] are kept; past that the one shown longest ago
-/// makes room. Each picture's bytes count against the session's
-/// [ImageBudget] (4 MiB); past it, images fall back.
+/// makes room. A picture's bytes count against the session's [ImageBudget]
+/// (4 MiB) when a clip that carries it is uploaded, not when it is made;
+/// once the session has uploaded that much no new picture is made, and a
+/// clip leaves out the pictures that no longer fit.
 class WireframeImages {
   WireframeImages({
     this.maxPictures = 128,
@@ -131,9 +145,9 @@ class WireframeImages {
     shown.clear();
     final session = guardedOr('image budget', null, () => budget?.sessionId);
     if (session != _session) {
-      // A new session: what failed for the budget may fit in its own. The
-      // failed pictures go for good, so the images they were made for are
-      // made again, not found failed.
+      // A new session: a picture that could not be made is tried again.
+      // The failed pictures go for good, so the images they were made for
+      // are made again, not found failed.
       _session = session;
       for (final p in all) {
         if (p.failed) p._evicted = true;
@@ -152,6 +166,7 @@ class WireframeImages {
       final b = budget;
       if (b != null &&
           !guardedOr('image budget', false, () => b.hasRoom(_session))) {
+        budgetUsedUp();
         return null;
       }
       if (_newThisFrame >= maxNewPerFrame || _pending >= maxPending) {
@@ -173,18 +188,17 @@ class WireframeImages {
       return null;
     }
     if (picture.failed || picture.css == null) return null;
-    final b = budget;
-    if (b != null && picture.session != _session) {
-      // Shown again in a new session: counted against its budget too.
-      if (!guardedOr('image budget', false, () => b.admit(_session, picture!.bytes))) {
-        return null;
-      }
-      picture.session = _session;
-    }
     shown.add(picture);
     picture.lastShown = _now;
     return picture;
   }
+
+  /// Says, once with `debug: true`, that the session's budget has no room:
+  /// an image got no picture, or a clip left pictures out.
+  static void budgetUsedUp() => debugOnce(
+      'picture budget',
+      () => "Traceway: replay picture dropped: the session's "
+          '4 MiB of pictures is used up');
 
   WireframePicture? _find(ui.Image image, String key) {
     final own = _bySource[image];
@@ -268,18 +282,7 @@ class WireframeImages {
         picture.failed = true;
         return;
       }
-      final b = budget;
-      final session = _session;
-      if (b != null && !b.admit(session, encoded.byteLength)) {
-        debugOnce(
-            'picture budget',
-            () => "Traceway: replay picture dropped: the session's "
-                '4 MiB of pictures is used up');
-        picture.failed = true;
-        return;
-      }
       picture
-        ..session = session
         ..bytes = encoded.byteLength
         ..css = '.im.${picture.cls}{background:url(data:${encoded.mime};'
             'base64,${encoded.base64}) center/cover no-repeat}';

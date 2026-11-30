@@ -17,6 +17,7 @@ import 'core/endpoints.dart';
 import 'core/ids.dart';
 import 'core/matcher.dart';
 import 'core/merge.dart';
+import 'core/refusal_gate.dart';
 import 'core/ring_buffer.dart';
 import 'core/settings.dart';
 import 'core/trigger_engine.dart';
@@ -95,6 +96,7 @@ class TracewayTestOverrides {
     this.collectionHealthDelayMs,
     this.networkInterfaces,
     this.startGate,
+    this.now,
   });
 
   final LogRecordExporter? logExporter;
@@ -127,6 +129,10 @@ class TracewayTestOverrides {
   /// before it starts: what the app does in the first moments after
   /// `Traceway.run`, while the SDK reads its state.
   final Future<void>? startGate;
+
+  /// The clock the pauses after a refused upload are measured on, in ms
+  /// since the epoch.
+  final int Function()? now;
 }
 
 class TracewayClient with WidgetsBindingObserver implements RouterHooks {
@@ -190,11 +196,14 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     _triggers = TriggerEngine(random: _overrides?.random);
     _triggers.setTriggers(settings.triggers);
     _http = _overrides?.httpClient ?? http.Client();
+    _gates = RefusalGates(now: _overrides?.now);
+    final recordingsUrl = _endpoints?.recordings ?? '';
     _recordings = RecordingsTransport(
-      url: _endpoints?.recordings ?? '',
+      url: recordingsUrl,
       token: _token ?? '',
       httpClient: _http,
       onFailed: _scheduleHealth,
+      gate: _gates.of(recordingsUrl),
     );
     // A streamed segment must leave before the frame ring buffer wraps.
     final ringMs =
@@ -216,6 +225,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       send: _sendMetrics,
       store: () => _store,
       storageScope: _routes.metrics.key,
+      gate: _gates.of(_routes.metrics.url),
       scopeName: tracewaySdkName,
       scopeVersion: tracewaySdkVersion,
       dimensions: _options.metricDimensions,
@@ -275,6 +285,10 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   late final RingBuffer<TelemetryItem> _buffer;
   late final TriggerEngine _triggers;
   late final http.Client _http;
+
+  /// The pauses of the endpoints that refused an upload, by URL: every
+  /// sender of this client asks here before it posts.
+  late final RefusalGates _gates;
   late final RecordingsTransport _recordings;
   late final ReplayController _replay;
   late final bool _videoSupported;
@@ -926,6 +940,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
               'traces': OtlpDestination(endpoints.traces, _tracewayAuth),
             },
             httpClient: _http,
+            gates: _gates,
             admitLog: admitLog,
             admitSpans: admitSpans,
           );
@@ -939,6 +954,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
             directory: dir(externalName ?? 'outbox'),
             destinations: {'logs': routes.logs, 'traces': routes.traces},
             httpClient: _http,
+            gates: _gates,
             admitLog: admitLog,
             admitSpans: admitSpans,
           );
@@ -1129,7 +1145,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   }
 
   /// Hand the old report directly to its OTLP destination. It already has
-  /// durable storage of its own, and stays there across transient failures.
+  /// durable storage of its own, and stays there across transient failures,
+  /// and while the destination is paused after a refusal.
   Future<bool> _deliverLegacy(LegacyReport report) async {
     final destination = _routes.traceway;
     if (_shutdown || destination == null) return false;
@@ -1174,7 +1191,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       return await injected.export([record]) == ExportResult.success;
     }
     final body = OtlpLogRecordTransformer.transformLogRecords([record]).writeToBuffer();
-    final status = await postOtlp(_http, destination, body);
+    final status = await postOtlp(_http, destination, body,
+        gate: _gates.of(destination.url));
     return status >= 200 && status < 300;
   }
 
@@ -2078,9 +2096,51 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   void forgetRequestSpan(String traceparent) =>
       guarded('trace header', () => _requestSpans.remove(traceparent));
 
-  static bool _urlMatches(Pattern pattern, String url) => pattern is String
-      ? url.startsWith(pattern)
-      : pattern.allMatches(url).isNotEmpty;
+  static final RegExp _schemePrefix = RegExp(r'^[A-Za-z][A-Za-z0-9+.-]*://');
+  static final RegExp _portThenPath = RegExp(r':[0-9]+(?:[/?#]|$)');
+
+  /// Whether [pattern], an entry of
+  /// [TracewayOptions.propagateTraceHeaderUrls], selects [url]. A `RegExp`
+  /// selects what it matches. A `String` is a prefix of the URL, and one
+  /// that names a host selects that host only: the header names the app's
+  /// trace, and `https://api.example.com` must not send it to
+  /// `https://api.example.com.other.net` or to
+  /// `https://api.example.com@other.host`.
+  static bool _urlMatches(Pattern pattern, String url) {
+    if (pattern is! String) return pattern.allMatches(url).isNotEmpty;
+    final scheme = _schemePrefix.matchAsPrefix(pattern)?.end;
+    // No host in it (`http`, `https://`): a plain prefix.
+    if (scheme == null || scheme == pattern.length) {
+      return url.startsWith(pattern);
+    }
+    // The scheme and the authority have no case; the rest has.
+    var authorityEnd = pattern.length;
+    for (var i = scheme; i < pattern.length; i++) {
+      if ('/?#'.contains(pattern[i])) {
+        authorityEnd = i;
+        break;
+      }
+    }
+    if (url.length < pattern.length ||
+        url.substring(0, authorityEnd).toLowerCase() !=
+            pattern.substring(0, authorityEnd).toLowerCase()) {
+      return false;
+    }
+    if (authorityEnd < pattern.length) {
+      return url.startsWith(pattern.substring(authorityEnd), authorityEnd);
+    }
+    // The entry ends inside the authority, so it names the whole host: the
+    // URL ends there, goes on with its path, query or fragment, or, when
+    // the entry names no port, with a port and then one of those.
+    if (url.length == authorityEnd || '/?#'.contains(url[authorityEnd])) {
+      return true;
+    }
+    final authority = pattern.substring(scheme);
+    final host = authority.substring(authority.lastIndexOf('@') + 1);
+    final hasPort =
+        host.startsWith('[') ? host.contains(']:') : host.contains(':');
+    return !hasPort && _portThenPath.matchAsPrefix(url, authorityEnd) != null;
+  }
 
   void recordNetworkEvent(NetworkEvent event) =>
       guarded('request', () => _recordNetworkEvent(event));
@@ -2771,7 +2831,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   }
 
   /// Uploads what the last run left in the buffer for this session, within
-  /// the window, through the outbox so a failed upload is retried.
+  /// the window, through the outbox so a failed upload is retried. For a
+  /// destination that is paused after a refusal the outbox takes nothing:
+  /// they are dropped, as a live batch is.
   ///
   /// They are taken now and queued once the record whose trigger flushed
   /// them was sent, in the same turn: the queue sends its batches oldest
@@ -3235,8 +3297,11 @@ class _SessionImageBudget implements ImageBudget {
       _client._replay.budget.hasImageRoom(sessionId);
 
   @override
-  bool admit(String? sessionId, int bytes) =>
-      _client._replay.budget.admitImage(sessionId, bytes);
+  int room(String? sessionId) => _client._replay.budget.imageRoom(sessionId);
+
+  @override
+  Set<int> charged(String? sessionId) =>
+      _client._replay.budget.chargedImages(sessionId);
 }
 
 /// The OpenTelemetry factory the SDK installs when the app has none: the

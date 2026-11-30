@@ -184,12 +184,14 @@ class TracewayOptions {
 
   /// Requests that carry a W3C `traceparent` header naming their client
   /// span, so the backend's spans join the app's trace in Traceway or any
-  /// OpenTelemetry backend. A [String] matches URLs that start with it, a
-  /// [RegExp] URLs it matches. Empty by default: a header a server does not
-  /// expect can break a strict CORS or signature check.
+  /// OpenTelemetry backend. A [String] matches URLs that start with it,
+  /// and one that names a host (`https://api.example.com`) matches that
+  /// host only, on any port: not `https://api.example.com.other.net`. A
+  /// [RegExp] matches the URLs it matches. Empty by default: a header a
+  /// server does not expect can break a strict CORS or signature check.
   ///
   /// ```dart
-  /// propagateTraceHeaderUrls: ['https://api.example.com/', RegExp(r'^https://[a-z]+\.example\.com/')],
+  /// propagateTraceHeaderUrls: ['https://api.example.com', RegExp(r'^https://[a-z]+\.example\.com/')],
   /// ```
   final List<Pattern> propagateTraceHeaderUrls;
 

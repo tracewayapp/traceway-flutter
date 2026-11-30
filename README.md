@@ -35,6 +35,7 @@ Error tracking, session context and session replay for Flutter apps, built on th
 - Sessions, with the breadcrumb timeline of each one
 - **Any OpenTelemetry backend** — send logs, spans and metrics to an OpenTelemetry Collector, Grafana, Honeycomb or any OTLP/HTTP receiver with `telemetry:`, next to Traceway or without it (standalone)
 - Telemetry that failed to send is kept on disk and retried (logs and spans: up to 200 batches, for 24 hours; a replay clip waits in memory only, up to 10 MiB of them, is tried 4 times over about 2.5 minutes and is lost with the process); the ring buffer is saved when the app goes to the background, so a session that goes on after the system killed the app still has its breadcrumbs (`buffer.persist`)
+- A server that refuses the token or the address (a 401, 403 or 404) is not asked again with every batch: uploads to that endpoint pause for 1 minute, then for 2, 4, 8, 16 and 30 minutes while it keeps refusing, and the first upload the server takes ends it. Logs, spans, metrics and replay each pause on their own. What is collected during a pause is dropped, exceptions and messages included; batches already queued on disk wait there and are sent once the server takes uploads again. With `debug: true` the console says it once
 - Setup: `Traceway.run` around your app, plus the navigator observer
 
 ## Requirements
@@ -432,7 +433,7 @@ What a wireframe shows of an image is decided when the frame is captured (a pict
 | `always` | any | the same |
 
 - **The picture** is made from the image's decoded pixels, never a screenshot: the part its `fit` and `alignment` show, at its displayed size (one pixel per logical pixel, longest side at most 384), tint and mirroring included. The raster thread draws it and a background isolate encodes it, as JPEG at quality 0.45; a picture with see-through pixels is never JPEG (it would replay as a box over white) but PNG, its longest side at most 192 px. One over 48 KiB is tried again at half size, then left out. The first frame shows the URL or the placeholder, a later one the picture. Until it is ready, or when it cannot be made, an image falls back to its URL or the placeholder.
-- **Bounded**: the same image at the same size is one picture however many widgets show it; at most 128 per recorder (the one shown longest ago makes room), and a session encodes at most 4 MiB of pictures (`traceway.replay.image_bytes` on session events: the bytes encoded, whether or not a clip then uploaded them). That bounds the pictures made, not the upload: every segment starts with the whole screen, so a picture goes up again with each segment that shows it, within 128 KiB of inline picture data per segment (past that the segment keeps its layout and loses its pictures) and the session's 50 MiB of replay. An animated image (a GIF) is not recorded frame by frame: after its first three frames it is its URL or the placeholder, at any capture rate, until it rests.
+- **Bounded**: the same image at the same size is one picture however many widgets show it; at most 128 per recorder (the one shown longest ago makes room), and a session uploads at most 4 MiB of pictures (`traceway.replay.image_bytes` on session events). A picture counts when a segment that carries it is uploaded, once per session however many segments carry it, and not for being made: a session that buffers and uploads nothing spends nothing, so an error's clip still has its pictures. Once a session has uploaded its 4 MiB no new picture is made, and a clip leaves out the ones that no longer fit (their images are placeholders). That bounds the pictures counted, not the upload: every segment starts with the whole screen, so a picture goes up again with each segment that shows it, within 128 KiB of inline picture data per segment (past that the segment keeps its layout and loses its pictures) and the session's 50 MiB of replay. An animated image (a GIF) is not recorded frame by frame: after its first three frames it is its URL or the placeholder, at any capture rate, until it rests.
 - **Unmetered** is what `TracewayOptions.isUnmeteredNetwork` says when the app sets it (from `connectivity_plus`, say); otherwise the SDK guesses from the network interfaces that are up (Android `wlan*`/`eth*`, iOS `en0`, desktop Wi-Fi and Ethernet), without a plugin. The guess reads the interfaces' names only: it takes a hotspot shared by a phone for Wi-Fi, and any `wlan*` interface with an address, whatever carries the traffic (a Wi-Fi network without internet, say). An app that must not upload pictures over mobile data answers `isUnmeteredNetwork` itself. Until the network is known, it counts as metered. The policy covers the pictures only: replay clips and segments, video and telemetry upload on any network.
 - A `DecorationImage` (a `BoxDecoration` image, `CircleAvatar.backgroundImage`) keeps its URL or the placeholder: its pixels are not inlined.
 - A stricter setting (`always` to `wifi` or `off`, `wifi` to `off`) takes effect as soon as it arrives: the frames held and the clips not yet uploaded are dropped, and the screen is taken again. A looser one drops nothing. Every image inside a mask is a placeholder, and nothing of it is drawn or encoded.
@@ -499,6 +500,8 @@ In a [wireframe](#wireframe) a blank mask is a box of its color and nothing insi
 
 The mask covers the widget where it is in each recorded frame: its place is read from the render tree when the frame is captured, so it stays on the widget while that scrolls in a list, animates or is transformed.
 
+A `TracewayMask` also covers what the widgets inside it open: the menu of a `DropdownButton` or `PopupMenuButton`, and a dialog or bottom sheet opened with `showDialog` or `showModalBottomSheet` from a context inside the mask, are recorded with the same mode (a blank mask, and a video's pixelation, cover the whole screen while such a dialog or sheet is open). A marker key does not do this, and neither do `showCupertinoDialog`, `showCupertinoModalPopup` or a route you push yourself: mask their content. A mask around a `Hero` does not fly with it either: put the mask inside the `Hero`.
+
 In tap records, the shown text, the label and the keys of a masked widget and of everything inside it are left out (see [Naming views](#naming-views)).
 
 `TracewayPrivacyMask`, the name in 1.x and 2.0.0-beta.1, is a deprecated alias of `TracewayMask`.
@@ -545,12 +548,12 @@ final res = await client.get(Uri.parse('https://api.example.com/users'));
 
 `TracewayHttpClient()` without an argument wraps the default `http.Client`. That client sits on dart:io, so `captureNetwork` sees it too, but the SDK recognizes requests sent through `TracewayHttpClient` and records each one once, with one `traceparent`.
 
-**Connect requests to backend traces.** `propagateTraceHeaderUrls` lists the URLs whose requests carry a W3C `traceparent` header naming the request's client span, so the backend's spans join the app's trace in Traceway or any OpenTelemetry backend. A `String` matches URLs that start with it, a `RegExp` URLs it matches:
+**Connect requests to backend traces.** `propagateTraceHeaderUrls` lists the URLs whose requests carry a W3C `traceparent` header naming the request's client span, so the backend's spans join the app's trace in Traceway or any OpenTelemetry backend. A `String` matches URLs that start with it, and one that names a host (`https://api.example.com`) matches that host only, on any port: not `https://api.example.com.other.net`. A `RegExp` matches the URLs it matches:
 
 ```dart
 TracewayOptions(
   propagateTraceHeaderUrls: [
-    'https://api.example.com/',
+    'https://api.example.com',
     RegExp(r'^https://[a-z]+\.example\.com/'),
   ],
 )

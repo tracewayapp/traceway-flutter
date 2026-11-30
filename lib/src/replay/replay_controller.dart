@@ -320,6 +320,9 @@ class ReplayController {
           onBudgetExceeded?.call();
           return;
         }
+        // Its pictures leave the device with it: counted now, each once per
+        // session, not when they were made.
+        budget.chargeImages(budgetSession, clip.pictures);
         transport.send([segment]);
       } catch (_) {
         // Anything else that fails loses the clip, never the app.

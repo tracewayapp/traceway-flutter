@@ -2,6 +2,7 @@
 // where a picture sits in its box, and the pictures a wireframe inlines.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show gzip;
 import 'dart:math';
 import 'dart:ui' as ui;
 
@@ -11,7 +12,6 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:traceway/src/replay/collection_budget.dart';
 import 'package:traceway/src/replay/network_state.dart';
 import 'package:traceway/src/traceway_client.dart';
 import 'package:traceway/src/traceway_image_policy.dart';
@@ -50,6 +50,28 @@ Uint8List noise(int w, int h, int seed) {
   final out = Uint8List(w * h * 4);
   for (var i = 0; i < out.length; i++) {
     out[i] = i % 4 == 3 ? 255 : random.nextInt(256);
+  }
+  return out;
+}
+
+/// A photo that weighs about 33 KiB as a 384 px JPEG: 2 px blocks of
+/// random color around grey.
+Uint8List _blocks(int w, int h, int seed) {
+  final random = Random(seed);
+  final cols = (w / 2).ceil();
+  final cells = [
+    for (var i = 0; i < cols * (h / 2).ceil() * 3; i++) 64 + random.nextInt(128),
+  ];
+  final out = Uint8List(w * h * 4);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      final c = ((y ~/ 2) * cols + (x ~/ 2)) * 3;
+      final i = (y * w + x) * 4;
+      out[i] = cells[c];
+      out[i + 1] = cells[c + 1];
+      out[i + 2] = cells[c + 2];
+      out[i + 3] = 255;
+    }
   }
   return out;
 }
@@ -193,21 +215,24 @@ class _Budget implements ImageBudget {
   _Budget(this.max);
   int max;
   String? session = 's1';
+
+  /// What each session has uploaded of pictures.
   final Map<String?, int> used = {};
 
   @override
   String? get sessionId => session;
 
   @override
-  bool hasRoom(String? sessionId) => (used[sessionId] ?? 0) < max;
+  bool hasRoom(String? sessionId) => room(sessionId) > 0;
 
   @override
-  bool admit(String? sessionId, int bytes) {
-    final now = used[sessionId] ?? 0;
-    if (now + bytes > max) return false;
-    used[sessionId] = now + bytes;
-    return true;
+  int room(String? sessionId) {
+    final left = max - (used[sessionId] ?? 0);
+    return left > 0 ? left : 0;
   }
+
+  @override
+  Set<int> charged(String? sessionId) => const {};
 }
 
 void main() {
@@ -621,62 +646,79 @@ void main() {
     });
 
     testWidgets(
-        'one picture per image and size across widgets, the per-session '
-        'budget, and a new session', (tester) async {
+        'one picture per image and size across widgets; a session that has '
+        'uploaded its budget makes no new one, the next session does',
+        (tester) async {
       await load(tester);
       final budget = _Budget(1 << 20);
-      await tester.pumpWidget(_screen([
-        _box(Image(image: _Picture(photo, 'a'))),
-        _box(Image(image: _Picture(photo, 'b'))),
-        _box(Image(image: _Picture(photo, 'c')), width: 60, height: 40),
-      ]));
+      List<Widget> shown() => [
+            _box(Image(image: _Picture(photo, 'a'))),
+            _box(Image(image: _Picture(photo, 'b'))),
+            _box(Image(image: _Picture(photo, 'c')), width: 60, height: 40),
+          ];
+      await tester.pumpWidget(_screen(shown()));
       final images = WireframeImages()..budget = budget;
       final capture = WireframeCapture()..images = images;
       await _captureSettled(tester, capture, images);
-      var screen = _capture(capture);
+      final frame =
+          capture.capture(_rootKey.currentContext! as Element, DateTime.now())!;
+      var screen = frame.screen!;
       final classes = _pictureNodes(screen).map((n) => n.attributes['class']);
       // Clones of one decoded image share a picture; another size is another.
       expect(classes, ['im p0', 'im p0', 'im p1']);
-      final spent = budget.used['s1']!;
-      expect(spent, images.all.fold<int>(0, (sum, p) => sum + p.bytes));
+      // The frame says what its pictures weigh: a clip that carries them is
+      // what counts them against the session, not their making.
+      expect(images.all.map((p) => p.bytes), everyElement(greaterThan(0)));
+      expect({for (final p in frame.pictures.values) p.id: p.bytes},
+          {for (final p in images.all) p.id: p.bytes});
+      expect(
+          frame.pictures.keys,
+          [
+            for (final n in screen.children)
+              if (n.tag == 'style') n.id,
+          ]);
 
-      // A new session counts the pictures it shows again.
-      budget.session = 's2';
+      // The session has uploaded all the pictures it may: an image that
+      // comes on screen now gets none, the ones made before are still shown.
+      budget.used['s1'] = budget.max;
+      await tester.pumpWidget(_screen([
+        ...shown(),
+        _box(Image(image: _Picture(photo, 'd')), width: 30, height: 20),
+      ]));
+      screen = await _captureSettled(tester, capture, images);
       screen = _capture(capture);
       expect(_pictureNodes(screen), hasLength(3));
-      expect(budget.used['s2'], spent);
-
-      // Past the budget, images fall back.
-      budget
-        ..session = 's3'
-        ..max = 10;
-      screen = _capture(capture);
-      expect(_pictureNodes(screen), isEmpty);
       expect(allNodes(screen).where((n) => n.attributes['class'] == 'im'),
-          hasLength(3));
+          hasLength(1));
+      expect(images.all, hasLength(2));
+
+      // A new session has room: the image gets its picture.
+      budget.session = 's2';
+      await _captureSettled(tester, capture, images);
+      screen = _capture(capture);
+      expect(_pictureNodes(screen), hasLength(4));
+      expect(images.all, hasLength(3));
     });
 
     testWidgets(
-        'a picture that failed for one session\'s budget is made again in the '
-        'next session (FLT2-12)', (tester) async {
+        'an image the session had no room for gets its picture in the next '
+        'session (FLT2-12)', (tester) async {
       await load(tester);
-      final budget = _Budget(10);
+      final budget = _Budget(10)..used['s1'] = 10;
       await tester.pumpWidget(_screen([_box(Image(image: _Picture(photo, 'a')))]));
       final images = WireframeImages()..budget = budget;
       final capture = WireframeCapture()..images = images;
       await _captureSettled(tester, capture, images);
       var screen = _capture(capture);
-      expect(_pictureNodes(screen), isEmpty, reason: 'over the budget of s1');
-      expect(images.all.single.failed, isTrue);
+      expect(_pictureNodes(screen), isEmpty,
+          reason: 's1 has uploaded all the pictures it may');
+      expect(images.all, isEmpty);
 
-      budget
-        ..session = 's2'
-        ..max = 1 << 20;
+      budget.session = 's2';
       await _captureSettled(tester, capture, images);
       screen = _capture(capture);
       expect(_pictureNodes(screen), hasLength(1),
           reason: 'the same image, still on screen, gets its picture');
-      expect(budget.used['s2'], greaterThan(0));
     });
 
     testWidgets(
@@ -1027,19 +1069,116 @@ void main() {
       });
     });
 
-    test('the image budget: 4 MiB per session, kept with the replay budget',
-        () {
-      final budget = CollectionBudget();
-      expect(budget.maxImageBytes, 4 * 1024 * 1024);
-      expect(budget.hasImageRoom('s1'), isTrue);
-      expect(budget.admitImage('s1', 4 * 1024 * 1024 - 10), isTrue);
-      expect(budget.admitImage('s1', 11), isFalse);
-      expect(budget.admitImage('s1', 10), isTrue);
-      expect(budget.hasImageRoom('s1'), isFalse);
-      expect(budget.snapshot('s1')['traceway.replay.image_bytes'],
-          4 * 1024 * 1024);
-      expect(budget.hasImageRoom('s2'), isTrue);
-      expect(budget.snapshot('s2')['traceway.replay.image_bytes'], 0);
+    testWidgets(
+        'a session that buffers spends none of its 4 MiB on pictures that '
+        'stay on the device: an error\'s clip has its pictures, and '
+        'image_bytes is what it carried', (tester) async {
+      final posts = <http.Request>[];
+      final app = (await tester.runAsync(() => TracewayClient.initializeForTest(
+            'token@https://traceway.test',
+            const TracewayOptions(
+              remoteConfig: false,
+              screenCapture: true,
+              screenCaptureMode: TracewayScreenCaptureMode.wireframe,
+            ),
+            overrides: TracewayTestOverrides(
+              httpClient: MockClient((request) async {
+                if (request.url.path.endsWith('/api/recordings')) {
+                  posts.add(request);
+                }
+                return http.Response('{}', 200);
+              }),
+            ),
+          )))!;
+      addTearDown(() => tester.runAsync(app.shutdown));
+      // The recorder's clock is the test's, well before the client's: the
+      // error's clip starts with the last screen recorded.
+      var now = DateTime.now().subtract(const Duration(minutes: 10));
+      await tester.pumpWidget(_screen(const []));
+      final recorder =
+          WireframeRecorder(rootKey: _rootKey, maxFrames: 20, now: () => now);
+      app.screenRecorder = recorder;
+      // `replay.images = always`, as a project's settings would say.
+      recorder.imagePolicy = TracewayImagePolicy.always;
+      final session = app.currentSessionId;
+      int imageBytes() =>
+          app.replay.budget.snapshot(session)['traceway.replay.image_bytes']!;
+      // The recorder's timers are the test's; the pictures are made in the
+      // real event loop: both are given their turn until the screen is
+      // recorded with every picture it will get.
+      Future<void> settle() async {
+        for (var i = 0; i < 400; i++) {
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)));
+          now = now.add(const Duration(milliseconds: 250));
+          await tester.pump(const Duration(milliseconds: 250));
+          if (recorder.isSettled) return;
+        }
+        fail('the recorder did not settle');
+      }
+
+      // A feed of photos, 8 a screen: each about 33 KiB as a JPEG, more
+      // than 4 MiB between them, none of it uploaded.
+      const photos = 136;
+      for (var first = 0; first < photos; first += 8) {
+        final shown = [
+          for (var i = first; i < first + 8; i++)
+            (await tester.runAsync(
+                () => imageOf(_blocks(384, 384, i), 384, 384)))!,
+        ];
+        await tester.pumpWidget(_screen([
+          SizedBox(
+            width: 800,
+            height: 600,
+            child: Stack(children: [
+              for (final (i, photo) in shown.indexed)
+                Positioned(
+                  key: ValueKey(first + i),
+                  left: 10.0 * i,
+                  top: 10.0 * i,
+                  width: 384,
+                  height: 384,
+                  child: Image(image: _Picture(photo, '${first + i}')),
+                ),
+            ]),
+          ),
+        ]));
+        await settle();
+        imageCache
+          ..clear()
+          ..clearLiveImages();
+        for (final photo in shown) {
+          photo.dispose();
+        }
+      }
+      expect(posts, isEmpty);
+      final beforeTheError = imageBytes();
+
+      // Another screen for a while, then one with a photo, and an error.
+      await tester.pumpWidget(_screen(const [Text('Settings')]));
+      now = now.add(const Duration(seconds: 40));
+      await settle();
+      final last = (await tester.runAsync(
+          () => imageOf(_blocks(384, 384, photos), 384, 384)))!;
+      await tester.pumpWidget(_screen([
+        _box(Image(image: _Picture(last, 'last')), width: 384, height: 384),
+      ]));
+      await settle();
+      await tester.runAsync(() async {
+        app.captureException(StateError('boom'));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await app.replay.drain();
+      });
+
+      final body = utf8.decode(gzip.decode(posts.single.bodyBytes));
+      final carried = {
+        for (final match in RegExp(r'data:image/jpeg;base64,([A-Za-z0-9+/=]+)')
+            .allMatches(body))
+          match.group(1)!,
+      };
+      expect(carried, hasLength(1), reason: 'the clip shows the photo');
+      expect(beforeTheError, 0, reason: 'nothing had left the device');
+      expect(imageBytes(), base64Decode(carried.single).length);
     });
 
     testWidgets(
@@ -1090,8 +1229,18 @@ void main() {
       await settle();
       final clip = (await tester.runAsync(() => recorder.captureRecording('c')))!;
       expect(jsonEncode(clip.events), contains('data:image/jpeg;base64,'));
+      expect(clip.pictures.values.single, greaterThan(0));
+      // Made and shown, not uploaded: the session has spent nothing.
       expect(app.replay.budget.snapshot(session)['traceway.replay.image_bytes'],
-          greaterThan(0));
+          0);
+      // An error uploads the screen: its picture is counted.
+      await tester.runAsync(() async {
+        app.captureException(StateError('boom'));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await app.replay.drain();
+      });
+      expect(app.replay.budget.snapshot(session)['traceway.replay.image_bytes'],
+          clip.pictures.values.single);
       await tester.pumpWidget(const SizedBox());
       await tester.runAsync(app.shutdown);
     });
