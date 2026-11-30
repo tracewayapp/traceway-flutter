@@ -3,13 +3,55 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
+import 'package:http/testing.dart';
+import 'package:traceway/src/core/settings.dart';
+import 'package:traceway/src/persistence/state_store.dart';
+import 'package:traceway/src/replay/collection_budget.dart';
 import 'package:traceway/src/replay/recordings_transport.dart';
+import 'package:traceway/src/replay/replay_controller.dart';
+import 'package:traceway/src/wireframe/segment_images.dart';
 import 'package:traceway/src/wireframe/vnode.dart';
 import 'package:traceway/src/wireframe/wireframe_capture.dart';
+import 'package:traceway/src/wireframe/wireframe_images.dart';
 import 'package:traceway/src/wireframe/wireframe_recorder.dart';
 
 class _LocalHttp extends HttpOverrides {}
+
+class _FailingBudget implements ImageBudget {
+  @override
+  String? get sessionId => throw StateError('sessionId');
+
+  @override
+  bool hasRoom(String? sessionId) => throw StateError('hasRoom');
+
+  @override
+  int room(String? sessionId) => throw StateError('room');
+
+  @override
+  Set<int> charged(String? sessionId) => throw StateError('charged');
+}
+
+/// The image budget of [session] in [budget], as the client gives it to
+/// its recorder.
+class _SessionBudget implements ImageBudget {
+  _SessionBudget(this.budget, this.session);
+  final CollectionBudget budget;
+  String? session;
+
+  @override
+  String? get sessionId => session;
+
+  @override
+  bool hasRoom(String? sessionId) => budget.hasImageRoom(sessionId);
+
+  @override
+  int room(String? sessionId) => budget.imageRoom(sessionId);
+
+  @override
+  Set<int> charged(String? sessionId) => budget.chargedImages(sessionId);
+}
 
 void main() {
   final start = DateTime.utc(2026, 1, 1);
@@ -41,8 +83,11 @@ void main() {
   ]);
   WireframeRecorder recorder() =>
       WireframeRecorder(rootKey: GlobalKey(), maxFrames: 10, now: () => at(5));
-  WireframeFrame frame(VNode s, int time, {double width = 200}) =>
-      WireframeFrame(s, Size(width, 100), at(time), href: '/checkout');
+  WireframeFrame frame(VNode s, int time,
+          {double width = 200,
+          Map<int, SegmentPicture> pictures = const {}}) =>
+      WireframeFrame(s, Size(width, 100), at(time),
+          href: '/checkout', pictures: pictures);
 
   Future<List<dynamic>> send(WireframeRecorder r, int since, int until) async {
     final clip = (await r.captureRecording(
@@ -169,17 +214,279 @@ void main() {
     },
   );
   test(
-      'a picture on screen goes up again with every segment that shows it: '
-      'the 4 MiB of pictures a session encodes do not bound what it uploads',
-      () async {
+      'a picture on screen goes up again with every segment that shows it, '
+      'and each segment says it carries it', () async {
     final r = recorder()
-      ..addFrameForTest(frame(screen([rule(20, url(1000))]), 1));
+      ..addFrameForTest(frame(screen([rule(20, url(1000))]), 1,
+          pictures: {20: (id: 7, bytes: 750)}));
     final first = (await r.captureRecording('a', since: at(0), until: at(3)))!;
     // Nothing new was captured: the same screen, carried over.
     final second = (await r.captureRecording('b', since: at(3), until: at(5)))!;
     for (final clip in [first, second]) {
       expect(clip.events.where((e) => e['type'] == 2), hasLength(1));
       expect(jsonEncode(clip.events), contains(url(1000)));
+      expect(clip.pictures, {7: 750});
     }
+  });
+
+  // The session's 4 MiB of pictures counts the pictures that leave the
+  // device: a picture is counted when a segment that carries it is taken
+  // for upload, once per session, and never for being made.
+  group('the session\'s picture budget', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+
+    // Three pictures of 60, 60 and 30 encoded bytes on one screen.
+    final a = url(80), b = url(80, char: 'B'), c = url(40, char: 'C');
+    const sizes = <int, SegmentPicture>{
+      20: (id: 1, bytes: 60),
+      21: (id: 2, bytes: 60),
+      22: (id: 3, bytes: 30),
+    };
+    VNode three() => screen([rule(20, a), rule(21, b), rule(22, c)]);
+
+    int counted(CollectionBudget budget, String session) =>
+        budget.snapshot(session)['traceway.replay.image_bytes']!;
+
+    test('a clip carries the pictures that fit, in order, and says which',
+        () async {
+      final budget = CollectionBudget(maxImageBytes: 100);
+      final r = recorder()
+        ..imageBudget = _SessionBudget(budget, 's1')
+        ..addFrameForTest(frame(three(), 0, pictures: sizes));
+      final clip = (await r.captureRecording('c', since: at(0), until: at(1)))!;
+      // 60 fits, another 60 does not, 30 still does.
+      expect(clip.pictures, {1: 60, 3: 30});
+      final json = jsonEncode(clip.events);
+      expect(json, contains(a));
+      expect(json, isNot(contains(b)));
+      expect(json, contains(c));
+      // The picture left out keeps its style node, empty: its image is the
+      // placeholder of the `im` class.
+      expect(json, contains('"_cssText":""'));
+      expect(json, contains('width:37px;height:29px'));
+      // Nothing was uploaded: nothing is counted.
+      expect(counted(budget, 's1'), 0);
+      expect(budget.imageRoom('s1'), 100);
+    });
+
+    test('a clip assembled on a background isolate does the same', () async {
+      final budget = CollectionBudget(maxImageBytes: 100);
+      final r = WireframeRecorder(
+          rootKey: GlobalKey(), maxFrames: 40, now: () => at(60))
+        ..imageBudget = _SessionBudget(budget, 's1');
+      for (var i = 0; i <= WireframeRecorder.inlineClipFrames + 2; i++) {
+        // Another screen object every second, the same pictures on it.
+        r.addFrameForTest(frame(three(), i, pictures: sizes));
+      }
+      final clip =
+          (await r.captureRecording('c', since: at(0), until: at(30)))!;
+      expect(r.lastClipIsolate, 'traceway wireframe clip');
+      expect(clip.pictures, {1: 60, 3: 30});
+      expect(jsonEncode(clip.events), isNot(contains(b)));
+    });
+
+    test('without a budget, and over the segment\'s own limit', () async {
+      final free = recorder()
+        ..addFrameForTest(frame(three(), 0, pictures: sizes));
+      expect(
+          (await free.captureRecording('c', since: at(0), until: at(1)))!
+              .pictures,
+          {1: 60, 2: 60, 3: 30});
+      // Past 128 KiB of picture data the segment keeps none: it carries
+      // none, whatever the budget had room for.
+      final heavy = url(140000);
+      final r = recorder()
+        ..imageBudget = _SessionBudget(CollectionBudget(), 's1')
+        ..addFrameForTest(frame(screen([rule(20, heavy)]), 0,
+            pictures: {20: (id: 9, bytes: 105000)}));
+      final clip = (await r.captureRecording('c', since: at(0), until: at(1)))!;
+      expect(jsonEncode(clip.events), isNot(contains('data:image')));
+      expect(clip.pictures, isEmpty);
+    });
+
+    test('a budget that fails costs the pictures, never the clip', () async {
+      final r = recorder()
+        ..imageBudget = _FailingBudget()
+        ..addFrameForTest(frame(three(), 0, pictures: sizes));
+      final clip = (await r.captureRecording('c', since: at(0), until: at(1)))!;
+      expect(clip.pictures, isEmpty);
+      expect(jsonEncode(clip.events), isNot(contains('data:image')));
+      expect(jsonEncode(clip.events), contains('width:37px;height:29px'));
+    });
+
+    /// A recorder and a controller on one clock, a session's budget between
+    /// them as in the client, and the bodies uploaded.
+    ({
+      WireframeRecorder recorder,
+      ReplayController controller,
+      _SessionBudget session,
+      List<String> uploads,
+      void Function(int seconds) at,
+    }) rig(CollectionBudget budget) {
+      var now = at(0);
+      final uploads = <String>[];
+      var index = 0;
+      final session = _SessionBudget(budget, 's1');
+      final r = WireframeRecorder(
+          rootKey: GlobalKey(), maxFrames: 40, now: () => now)
+        ..imageBudget = session;
+      final controller = ReplayController(
+        transport: RecordingsTransport(
+          url: 'https://h/api/recordings',
+          token: 'tok',
+          httpClient: MockClient((request) async {
+            uploads.add(utf8.decode(gzip.decode(request.bodyBytes)));
+            return http.Response('{}', 200);
+          }),
+        ),
+        sessionId: () => session.session,
+        nextSegmentIndex: () => index++,
+        budget: budget,
+        now: () => now,
+      )..attach(r);
+      addTearDown(controller.stop);
+      return (
+        recorder: r,
+        controller: controller,
+        session: session,
+        uploads: uploads,
+        at: (seconds) => now = at(seconds),
+      );
+    }
+
+    test(
+        'pictures are counted when their segment is uploaded, once a '
+        'session; a new session counts them again', () async {
+      final budget = CollectionBudget(maxImageBytes: 100);
+      final t = rig(budget);
+      t.controller.apply(Mode.buffer, maxAgeMs: 600000);
+      t.recorder.addFrameForTest(frame(three(), 0, pictures: sizes));
+      expect(counted(budget, 's1'), 0, reason: 'recorded, not uploaded');
+
+      t.at(10);
+      expect(t.controller.flush(30000, 'error-1'), isTrue);
+      await t.controller.drain();
+      expect(t.uploads, hasLength(1));
+      expect(t.uploads.last, allOf(contains(a), contains(c)));
+      expect(t.uploads.last, isNot(contains(b)));
+      expect(counted(budget, 's1'), 90);
+
+      // The next error's clip shows the same screen: the two pictures go
+      // up again and are not counted again; the third still has no room.
+      t.at(20);
+      expect(t.controller.flush(30000, 'error-2'), isTrue);
+      await t.controller.drain();
+      expect(t.uploads, hasLength(3),
+          reason: 'the error\'s clip and the session\'s');
+      for (final upload in t.uploads.skip(1)) {
+        expect(upload, allOf(contains(a), contains(c)));
+        expect(upload, isNot(contains(b)));
+      }
+      expect(counted(budget, 's1'), 90);
+
+      // A new session has its own 100 bytes.
+      t.session.session = 's2';
+      t.controller.onSessionStart();
+      t.at(30);
+      expect(t.controller.flush(30000, 'error-3'), isTrue);
+      await t.controller.drain();
+      expect(t.uploads.last, allOf(contains(a), contains(c)));
+      expect(counted(budget, 's2'), 90);
+    });
+
+    test('a clip that is refused or dropped counts none', () async {
+      // No room for any segment in the session's replay budget.
+      final refused = CollectionBudget(maxBytes: 10, maxImageBytes: 100);
+      var t = rig(refused);
+      t.controller.apply(Mode.buffer, maxAgeMs: 600000);
+      t.recorder.addFrameForTest(frame(three(), 0, pictures: sizes));
+      t.at(10);
+      t.controller.flush(30000, 'error-1');
+      await t.controller.drain();
+      expect(t.uploads, isEmpty);
+      expect(refused.snapshot('s1')['traceway.collection.dropped'],
+          greaterThan(0));
+      expect(counted(refused, 's1'), 0);
+
+      // Dropped before it went to the network (masking became stricter).
+      final dropped = CollectionBudget(maxImageBytes: 100);
+      t = rig(dropped);
+      t.controller.apply(Mode.buffer, maxAgeMs: 600000);
+      t.recorder.addFrameForTest(frame(three(), 0, pictures: sizes));
+      t.at(10);
+      t.controller.flush(30000, 'error-1');
+      t.controller.dropUnsent();
+      await t.controller.drain();
+      expect(t.uploads, isEmpty);
+      expect(counted(dropped, 's1'), 0);
+      // What it would have carried is still there for the next clip.
+      t.at(20);
+      t.controller.flush(30000, 'error-2');
+      await t.controller.drain();
+      expect(t.uploads.last, allOf(contains(a), contains(c)));
+      expect(counted(dropped, 's1'), 90);
+    });
+
+    test(
+        'a session that streams counts each picture with the segment that '
+        'first carries it: in all, what its pictures weigh', () async {
+      final budget = CollectionBudget();
+      final t = rig(budget);
+      t.controller.apply(Mode.stream, maxAgeMs: 600000);
+      t.at(1);
+      t.recorder.addFrameForTest(frame(screen([rule(20, a)]), 1,
+          pictures: {20: sizes[20]!}));
+      t.at(5);
+      t.controller.flush(0, null);
+      await t.controller.drain();
+      expect(t.uploads, hasLength(1));
+      expect(counted(budget, 's1'), 60);
+
+      // Two more pictures come on screen; the first stays.
+      t.recorder.addFrameForTest(frame(three(), 6, pictures: sizes));
+      t.at(10);
+      t.controller.flush(0, null);
+      await t.controller.drain();
+      expect(t.uploads, hasLength(2));
+      expect(t.uploads.last, allOf(contains(a), contains(b), contains(c)));
+      expect(counted(budget, 's1'), 150);
+
+      // A touch makes another segment of the same screen: nothing new.
+      t.at(12);
+      t.recorder.start();
+      t.recorder.pointerDown(1, const Offset(5, 5), touch: true);
+      t.at(15);
+      t.controller.flush(0, null);
+      await t.controller.drain();
+      expect(t.uploads, hasLength(3));
+      expect(t.uploads.last, contains(a));
+      expect(counted(budget, 's1'), 150);
+    });
+
+    test('the budget: 4 MiB a session, counted once a picture, kept', () {
+      final store = StateStore(null);
+      final budget = CollectionBudget(store: store);
+      expect(budget.maxImageBytes, 4 * 1024 * 1024);
+      expect(budget.imageRoom('s1'), 4 * 1024 * 1024);
+      budget.chargeImages('s1', {1: 4 * 1024 * 1024 - 10, 2: 4});
+      // Carried again by a later segment: not counted again.
+      budget.chargeImages('s1', {1: 4 * 1024 * 1024 - 10, 3: 2});
+      expect(budget.chargedImages('s1'), {1, 2, 3});
+      expect(budget.imageRoom('s1'), 4);
+      expect(budget.hasImageRoom('s1'), isTrue);
+      budget.chargeImages('s1', {4: 4});
+      expect(budget.hasImageRoom('s1'), isFalse);
+      expect(budget.snapshot('s1')['traceway.replay.image_bytes'],
+          4 * 1024 * 1024);
+      // The total is saved with the session: a restart inside it goes on
+      // counting from there.
+      final restarted = CollectionBudget(store: store);
+      expect(restarted.imageRoom('s1'), 0);
+      expect(restarted.chargedImages('s1'), isEmpty);
+      // Another session starts at 0.
+      expect(budget.chargedImages('s2'), isEmpty);
+      expect(budget.hasImageRoom('s2'), isTrue);
+      expect(budget.snapshot('s2')['traceway.replay.image_bytes'], 0);
+    });
   });
 }

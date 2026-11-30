@@ -24,11 +24,17 @@ void main() {
     expect(wireframe, isNot(contains('at most 100 ms of the UI isolate in any rolling second')));
   });
 
-  test('the picture budget bounds what is encoded, not what is uploaded', () {
+  test('the picture budget counts the pictures uploaded, not the ones made',
+      () {
     expect(CollectionBudget.defaultMaxImageBytes, 4 * 1024 * 1024);
-    expect(readme, contains('a session encodes at most 4 MiB of pictures'));
+    expect(readme, contains('a session uploads at most 4 MiB of pictures'));
     expect(readme, contains('within 128 KiB of inline picture data per segment'));
+    // Counted once per session, when a segment carries it: not per copy
+    // uploaded, and not when it is encoded.
+    expect(readme, contains('once per session however many segments carry it'));
+    expect(readme, isNot(contains('a session encodes at most 4 MiB')));
     expect(readme, isNot(contains('4 MiB of pictures per session, counted')));
+    expect(wireframe, isNot(contains('each encoded byte counts')));
   });
 
   test('a segment is not said to be a few kilobytes of JSON', () {

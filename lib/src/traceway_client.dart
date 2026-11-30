@@ -3277,8 +3277,11 @@ class _SessionImageBudget implements ImageBudget {
       _client._replay.budget.hasImageRoom(sessionId);
 
   @override
-  bool admit(String? sessionId, int bytes) =>
-      _client._replay.budget.admitImage(sessionId, bytes);
+  int room(String? sessionId) => _client._replay.budget.imageRoom(sessionId);
+
+  @override
+  Set<int> charged(String? sessionId) =>
+      _client._replay.budget.chargedImages(sessionId);
 }
 
 /// The OpenTelemetry factory the SDK installs when the app has none: the

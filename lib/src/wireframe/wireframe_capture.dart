@@ -62,6 +62,7 @@ import '../guarded.dart';
 import '../traceway_image_policy.dart';
 import '../traceway_mask_mode.dart';
 import '../traceway_mask.dart';
+import 'segment_images.dart';
 import 'vnode.dart';
 import 'wireframe_css.dart';
 import 'wireframe_glyphs.dart';
@@ -71,7 +72,11 @@ import 'wireframe_images.dart';
 /// One captured screen: the wireframe DOM of what the app painted.
 class WireframeFrame {
   WireframeFrame(this.screen, this.size, this.timestamp,
-      {this.href, this.nodes = 0});
+      {this.href, this.nodes = 0, this.pictures = const {}});
+
+  /// The pictures whose style nodes [screen] holds, by the node's id. A
+  /// clip counts the ones it carries against the session's image budget.
+  final Map<int, SegmentPicture> pictures;
 
   /// How many nodes the screen has, when the capture that made the frame
   /// counted them: what a clip of it costs to assemble.
@@ -165,6 +170,10 @@ class WireframeCapture {
   int _nextId = firstCapturedNodeId;
   Map<int, VNode> _previous = {};
   Map<int, VNode> _current = {};
+
+  /// The pictures of the frame being made; the same map from frame to
+  /// frame while the same pictures are on the page.
+  Map<int, SegmentPicture> _framePictures = const {};
   final Matrix4 _scratch = Matrix4.identity();
 
   late RenderObject _root;
@@ -227,7 +236,7 @@ class WireframeCapture {
     _previous = _current;
     _current = {};
     return WireframeFrame(screen, root.size, timestamp,
-        href: href, nodes: nodes);
+        href: href, nodes: nodes, pictures: _framePictures);
   }
 
   /// Forgets the previous frame, so the next capture shares nothing with it.
@@ -257,11 +266,19 @@ class WireframeCapture {
     // Only while pictures are allowed: once images are off, none of their
     // data stays on the page.
     final images = this.images;
+    final pictures = <int, SegmentPicture>{};
     if (_pictures && images != null) {
       for (final picture in images.lingering(timestamp)) {
-        styles.add(_intern(VNode.element(picture.styleId ??= _nextId++,
-            'style', {'_cssText': picture.css!}, const [])));
+        final id = picture.styleId ??= _nextId++;
+        styles.add(_intern(
+            VNode.element(id, 'style', {'_cssText': picture.css!}, const [])));
+        pictures[id] = (id: picture.id, bytes: picture.bytes);
       }
+    }
+    final last = _framePictures;
+    if (pictures.length != last.length ||
+        !pictures.keys.every(last.containsKey)) {
+      _framePictures = pictures;
     }
     styles.sort((a, b) => a.id.compareTo(b.id));
     return styles;

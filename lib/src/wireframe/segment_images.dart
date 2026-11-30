@@ -47,10 +47,58 @@ Iterable<Map<String, Object?>> _serializedNodes(
 
 final _remoteBackground = RegExp(r'background-image:url\("[^"]*"\);');
 
+/// One picture a frame's screen holds: the id that names it to the
+/// session's image budget, and what it weighs encoded.
+typedef SegmentPicture = ({int id, int bytes});
+
+/// Leaves out of [events] the pictures the session's image budget has no
+/// room for, and says which ones the segment carries (picture id to encoded
+/// bytes) and how many it left out. [pictures] are the pictures of the
+/// frames serialized, by the id of their style node. One counted already
+/// ([charged]) is carried for nothing; another only while [room] bytes are
+/// not passed by it and the ones this segment added before it. Without a
+/// budget ([room] null) every picture is carried. A picture left out keeps
+/// its node and its layout, as one over the segment's own limit does.
+({Map<int, int> carried, int omitted}) budgetWireframeSegmentPictures(
+  List<Map<String, Object?>> events,
+  Map<int, SegmentPicture> pictures, {
+  required int? room,
+  required Set<int> charged,
+}) {
+  final carried = <int, int>{};
+  final omitted = <int>{};
+  if (pictures.isEmpty) return (carried: carried, omitted: 0);
+  var added = 0;
+  for (final node in _serializedNodes(events)) {
+    final picture = pictures[node['id']];
+    final attrs = node['attributes'];
+    if (picture == null || attrs is! Map<String, Object?>) continue;
+    final css = attrs['_cssText'];
+    if (css is! String || css.isEmpty) continue;
+    // Decided once: a clip with several full snapshots serializes the
+    // same style again.
+    if (!carried.containsKey(picture.id) && !omitted.contains(picture.id)) {
+      if (room == null || charged.contains(picture.id)) {
+        carried[picture.id] = picture.bytes;
+      } else if (added + picture.bytes <= room) {
+        added += picture.bytes;
+        carried[picture.id] = picture.bytes;
+      } else {
+        omitted.add(picture.id);
+      }
+    }
+    if (omitted.contains(picture.id)) {
+      node['attributes'] = {...attrs, '_cssText': ''};
+    }
+  }
+  return (carried: carried, omitted: omitted.length);
+}
+
 /// Keep the recorded layout and event sequence when the pictures in this
 /// segment would exceed the allowance. Attribute maps can be shared with the
 /// frame ring and other exports, so replace them only in this serialization.
-void limitWireframeSegmentImages(List<Map<String, Object?>> events) {
+/// True when the pictures were taken out.
+bool limitWireframeSegmentImages(List<Map<String, Object?>> events) {
   var chars = 0;
   for (final node in _serializedNodes(events)) {
     final attrs = node['attributes'];
@@ -58,7 +106,7 @@ void limitWireframeSegmentImages(List<Map<String, Object?>> events) {
     chars += _rasterChars(attrs['_cssText'] as String);
     if (chars > _maxRasterUrlChars) break;
   }
-  if (chars <= _maxRasterUrlChars) return;
+  if (chars <= _maxRasterUrlChars) return false;
 
   final remoteImageIds = <int>{};
   for (final node in _serializedNodes(events)) {
@@ -96,4 +144,5 @@ void limitWireframeSegmentImages(List<Map<String, Object?>> events) {
       node['attributes'] = updated;
     }
   }
+  return true;
 }
