@@ -22,6 +22,8 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:traceway/src/core/merge.dart';
 import 'package:traceway/src/core/settings.dart';
+import 'package:traceway/src/events/traceway_navigator_observer.dart';
+import 'package:traceway/src/interaction/tap_target.dart';
 import 'package:traceway/src/replay/video_recorder.dart';
 import 'package:traceway/src/traceway_client.dart';
 import 'package:traceway/src/traceway_options.dart';
@@ -765,6 +767,288 @@ void main() {
               .any((region) => region.rect == shuttle),
           isTrue);
       await tester.pumpAndSettle();
+    });
+
+    group('a mask follows what its subtree opens', () {
+      const blur = TracewayMaskBlur();
+      const blank = TracewayMaskBlank(color: Color(0xFF123456));
+
+      // Whether a video mask of [mode] covers [rect].
+      bool covered(Rect rect, TracewayMaskMode mode) =>
+          maskRegionsIn(_rootKey.currentContext!).any((region) =>
+              identical(region.mode, mode) &&
+              region.rect.left <= rect.left &&
+              region.rect.top <= rect.top &&
+              region.rect.right >= rect.right &&
+              region.rect.bottom >= rect.bottom);
+
+      bool hasBox(VNode screen, String color) => allNodes(screen).any(
+          (n) => (n.attributes['style'] ?? '').contains('background:$color'));
+
+      Widget dropdown() => DropdownButton<String>(
+            value: 'IBAN 1',
+            items: const [
+              DropdownMenuItem(value: 'IBAN 1', child: Text('IBAN 1')),
+              DropdownMenuItem(value: 'IBAN 2', child: Text('IBAN 2')),
+            ],
+            onChanged: (_) {},
+          );
+
+      Widget popup() => PopupMenuButton<int>(
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 1, child: Text('Account 1234')),
+            ],
+            child: const Text('Accounts'),
+          );
+
+      Widget opener(String label, Future<void> Function(BuildContext) open) =>
+          Builder(
+            builder: (context) => TextButton(
+                onPressed: () => open(context), child: Text(label)),
+          );
+
+      Future<void> dialog(BuildContext context) => showDialog<void>(
+          context: context,
+          builder: (_) => const AlertDialog(title: Text('Jane Doe')));
+
+      for (final mode in <TracewayMaskMode>[blur, blank]) {
+        final name = mode is TracewayMaskBlur ? 'blur' : 'blank';
+
+        // What a recording may hold of [secret], shown at [rect] by a route
+        // a widget inside a mask of [mode] opened.
+        void expectMasked(String secret, Rect rect) {
+          final screen = _capture(WireframeCapture());
+          expect(allText(screen), isNot(contains(secret)), reason: 'wireframe');
+          if (mode is TracewayMaskBlank) {
+            expect(hasBox(screen, '#123456'), isTrue);
+          } else {
+            expect(allText(screen),
+                contains(secret.replaceAll(RegExp(r'\S'), '*')));
+          }
+          expect(covered(rect, mode), isTrue,
+              reason: 'video: a $name region covers $rect, in '
+                  '${[for (final r in maskRegionsIn(_rootKey.currentContext!)) r.rect]}');
+          final tap = describeTap(elementPathAt(rect.center)!)!;
+          expect(tap.text, isNull, reason: 'tap record');
+          expect(tap.selector, isNot(contains(secret)));
+        }
+
+        testWidgets('the menu of a masked DropdownButton ($name)',
+            (tester) async {
+          await tester.pumpWidget(_app(Scaffold(
+            body: Center(child: TracewayMask(mode: mode, child: dropdown())),
+          )));
+          await tester.tap(find.text('IBAN 1'));
+          await tester.pumpAndSettle();
+          expect(find.text('IBAN 2'), findsOneWidget);
+          expectMasked('IBAN 2', tester.getRect(find.text('IBAN 2')));
+        });
+
+        testWidgets('the menu of a masked PopupMenuButton ($name)',
+            (tester) async {
+          await tester.pumpWidget(_app(Scaffold(
+            body: Center(child: TracewayMask(mode: mode, child: popup())),
+          )));
+          await tester.tap(find.text('Accounts'));
+          await tester.pumpAndSettle();
+          expectMasked(
+              'Account 1234', tester.getRect(find.text('Account 1234')));
+        });
+
+        testWidgets('a dialog and a bottom sheet opened inside a mask ($name)',
+            (tester) async {
+          await tester.pumpWidget(_app(Scaffold(
+            body: Column(children: [
+              TracewayMask(
+                mode: mode,
+                child: Column(children: [
+                  opener('dialog inside', dialog),
+                  opener(
+                      'sheet inside',
+                      (context) => showModalBottomSheet<void>(
+                          context: context,
+                          builder: (_) => const Text('Jane Doe'))),
+                ]),
+              ),
+              opener('dialog outside', dialog),
+            ]),
+          )));
+          await tester.tap(find.text('dialog inside'));
+          await tester.pumpAndSettle();
+          expectMasked('Jane Doe', tester.getRect(find.text('Jane Doe')));
+          // The navigation is still named after the dialog.
+          expect(
+              TracewayNavigatorObserver.routePath(
+                  ModalRoute.of(tester.element(find.byType(AlertDialog)))!),
+              '/AlertDialog');
+          Navigator.of(tester.element(find.byType(AlertDialog))).pop();
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.text('sheet inside'));
+          await tester.pumpAndSettle();
+          expectMasked('Jane Doe', tester.getRect(find.text('Jane Doe')));
+          Navigator.of(tester.element(find.text('Jane Doe'))).pop();
+          await tester.pumpAndSettle();
+
+          // One opened outside the mask is recorded as it is.
+          await tester.tap(find.text('dialog outside'));
+          await tester.pumpAndSettle();
+          final title = tester.getRect(find.text('Jane Doe'));
+          expect(allText(_capture(WireframeCapture())), contains('Jane Doe'));
+          expect(covered(title, mode), isFalse);
+          expect(describeTap(elementPathAt(title.center)!)!.text, 'Jane Doe');
+          expect(
+              TracewayNavigatorObserver.routePath(
+                  ModalRoute.of(tester.element(find.byType(AlertDialog)))!),
+              '/AlertDialog');
+        });
+      }
+
+      testWidgets('nested masks: a blank one around or inside wins',
+          (tester) async {
+        const inner = TracewayMaskBlank(color: Color(0xFF654321));
+        for (final (outerMode, innerMode, expected) in <(
+          TracewayMaskMode,
+          TracewayMaskMode,
+          TracewayMaskMode
+        )>[
+          (blank, blur, blank),
+          (blur, blank, blank),
+          (blank, inner, blank),
+          (const TracewayMaskBlur(ratio: 0.2), blur, blur),
+        ]) {
+          await tester.pumpWidget(_app(Scaffold(
+            body: Center(
+              child: TracewayMask(
+                mode: outerMode,
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: TracewayMask(mode: innerMode, child: popup()),
+                ),
+              ),
+            ),
+          )));
+          await tester.tap(find.text('Accounts'));
+          await tester.pumpAndSettle();
+          final reason = '$outerMode around $innerMode';
+          final screen = _capture(WireframeCapture());
+          expect(allText(screen), isNot(contains('Account 1234')),
+              reason: reason);
+          expect(hasBox(screen, '#123456'), expected == blank, reason: reason);
+          expect(hasBox(screen, '#654321'), isFalse, reason: reason);
+          expect(
+              covered(tester.getRect(find.text('Account 1234')), expected),
+              isTrue,
+              reason: reason);
+          Navigator.of(tester.element(find.text('Account 1234'))).pop();
+          await tester.pumpAndSettle();
+        }
+      });
+
+      testWidgets('a menu opened from a dialog that a mask opened',
+          (tester) async {
+        await tester.pumpWidget(_app(Scaffold(
+          body: TracewayMask(
+            child: opener(
+                'open',
+                (context) => showDialog<void>(
+                    context: context,
+                    builder: (_) => AlertDialog(content: dropdown()))),
+          ),
+        )));
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('IBAN 1'));
+        await tester.pumpAndSettle();
+        expect(allText(_capture(WireframeCapture())), isNot(contains('IBAN')));
+        expect(covered(tester.getRect(find.text('IBAN 2')), blur), isTrue);
+      });
+
+      testWidgets('the selection handles of a masked field are no mask',
+          (tester) async {
+        // Flutter copies the field's themes around its handles too, in
+        // entries as large as the root overlay.
+        final controller = TextEditingController(text: 'Jane Doe');
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(_app(Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 200,
+              child: TracewayMask(
+                  mode: blank, child: TextField(controller: controller)),
+            ),
+          ),
+        )));
+        List<Rect> regions() => [
+              for (final r in maskRegionsIn(_rootKey.currentContext!)) r.rect
+            ];
+        final before = regions();
+        expect(before, hasLength(1));
+        await tester.longPress(find.byType(EditableText));
+        await tester.pumpAndSettle();
+        expect(find.byType(CompositedTransformFollower), findsWidgets);
+        expect(regions(), before);
+        final boxes = allNodes(_capture(WireframeCapture())).where((n) =>
+            (n.attributes['style'] ?? '').contains('background:#123456'));
+        expect(boxes, hasLength(1));
+      });
+
+      testWidgets('without a mask the menus are recorded as they are',
+          (tester) async {
+        await tester.pumpWidget(_app(Scaffold(
+          body: Column(children: [dropdown(), popup()]),
+        )));
+        await tester.tap(find.text('IBAN 1'));
+        await tester.pumpAndSettle();
+        expect(allText(_capture(WireframeCapture())), contains('IBAN 2'));
+        expect(maskRegionsIn(_rootKey.currentContext!), isEmpty);
+        expect(
+            describeTap(elementPathAt(tester.getCenter(find.text('IBAN 2')))!)!
+                .text,
+            'IBAN 2');
+        Navigator.of(tester.element(find.text('IBAN 2'))).pop();
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Accounts'));
+        await tester.pumpAndSettle();
+        expect(allText(_capture(WireframeCapture())), contains('Account 1234'));
+        expect(maskRegionsIn(_rootKey.currentContext!), isEmpty);
+      });
+
+      testWidgets('a TracewayMask records the nodes a marker key does',
+          (tester) async {
+        // KeyedSubtree is one element, as a mask was before it carried its
+        // mode into routes: the same nodes with the same ids.
+        Widget page(Widget Function(String marker, TracewayMaskMode, Widget) mask) =>
+            Scaffold(
+              appBar: AppBar(title: const Text('Account')),
+              body: Column(children: [
+                const Text('above'),
+                // Siblings cannot share a key.
+                mask('traceway-mask', blur,
+                    const ListTile(title: Text('Jane Doe'), subtitle: Text('IBAN 1'))),
+                mask('traceway-blank', const TracewayMaskBlank(),
+                    const SizedBox(width: 80, height: 20, child: Text('4242'))),
+                Center(child: mask('traceway-mask', blur, popup())),
+                const Text('below'),
+              ]),
+            );
+        await tester.pumpWidget(_app(page((marker, mode, child) =>
+            KeyedSubtree(key: ValueKey(marker), child: child))));
+        // The first capture of a font gives its style node an id for good.
+        _capture(WireframeCapture());
+        final keyed = dumpVNode(_capture(WireframeCapture()));
+        final keyedRegions = [
+          for (final r in maskRegionsIn(_rootKey.currentContext!)) r.rect
+        ];
+        await tester.pumpWidget(_app(page(
+            (marker, mode, child) => TracewayMask(mode: mode, child: child))));
+        expect(dumpVNode(_capture(WireframeCapture())), keyed);
+        expect(
+            [for (final r in maskRegionsIn(_rootKey.currentContext!)) r.rect],
+            keyedRegions);
+        expect(keyed, isNot(contains('Jane Doe')));
+        expect(keyed, contains('above'));
+      });
     });
 
     testWidgets('a marker key masks like TracewayMask', (tester) async {

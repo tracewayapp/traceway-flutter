@@ -499,6 +499,8 @@ In a [wireframe](#wireframe) a blank mask is a box of its color and nothing insi
 
 The mask covers the widget where it is in each recorded frame: its place is read from the render tree when the frame is captured, so it stays on the widget while that scrolls in a list, animates or is transformed.
 
+A `TracewayMask` also covers what the widgets inside it open: the menu of a `DropdownButton` or `PopupMenuButton`, and a dialog or bottom sheet opened with `showDialog` or `showModalBottomSheet` from a context inside the mask, are recorded with the same mode (a blank mask, and a video's pixelation, cover the whole screen while such a dialog or sheet is open). A marker key does not do this, and neither do `showCupertinoDialog`, `showCupertinoModalPopup` or a route you push yourself: mask their content. A mask around a `Hero` does not fly with it either: put the mask inside the `Hero`.
+
 In tap records, the shown text, the label and the keys of a masked widget and of everything inside it are left out (see [Naming views](#naming-views)).
 
 `TracewayPrivacyMask`, the name in 1.x and 2.0.0-beta.1, is a deprecated alias of `TracewayMask`.
