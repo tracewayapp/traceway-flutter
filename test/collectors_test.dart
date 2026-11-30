@@ -243,6 +243,132 @@ void main() {
       expect(spans, hasLength(3));
     });
 
+    // An entry that names a host selects that host only: the header names
+    // the app's trace, and must not reach a host that merely starts with
+    // the entry's text.
+    const host = 'https://api.example.com';
+    final tables = <(Pattern, Map<String, bool>)>[
+      (
+        host,
+        {
+          'https://api.example.com': true,
+          'https://api.example.com/x': true,
+          'https://api.example.com?x=1': true,
+          'https://api.example.com:8443/x': true,
+          'https://API.example.com/x': true,
+          'https://api.example.com.other.net/x': false,
+          'https://api.example.com@other.host/x': false,
+          'https://api.example.com:pass@other.host/x': false,
+          'https://api.example.com:443@other.host/x': false,
+          'https://api.example.community/x': false,
+          'http://api.example.com/x': false,
+        }
+      ),
+      (
+        '$host/',
+        {
+          'https://api.example.com/x': true,
+          'https://api.example.com.other.net/': false,
+        }
+      ),
+      (
+        '$host/v1',
+        {
+          'https://api.example.com/v1/users': true,
+          'https://api.example.com/v1beta': true,
+          'https://api.example.com/V1/users': false,
+          'https://api.example.com.other.net/v1/users': false,
+        }
+      ),
+      (
+        '$host:8443',
+        {
+          'https://api.example.com:8443/x': true,
+          'https://api.example.com:8443': true,
+          'https://api.example.com:84430/x': false,
+          'https://api.example.com:8443@h/': false,
+          'https://api.example.com/x': false,
+        }
+      ),
+      (
+        'https://',
+        {
+          'https://api.example.com/x': true,
+          'https://other.host/': true,
+          'https://api.example.com@other.host/x': true,
+          'http://api.example.com/x': false,
+        }
+      ),
+      (
+        'http',
+        {
+          'https://api.example.com/x': true,
+          'http://other.host/': true,
+        }
+      ),
+      (
+        'HTTPS://API.EXAMPLE.COM',
+        {
+          'https://api.example.com/x': true,
+          'https://api.example.com:8443/x': true,
+          'https://api.example.com.other.net/x': false,
+        }
+      ),
+      (
+        'HTTPS://API.EXAMPLE.COM/v1',
+        {
+          'https://api.example.com/v1/users': true,
+          'https://api.example.com/V1/users': false,
+        }
+      ),
+      (
+        'http://[::1]',
+        {
+          'http://[::1]/x': true,
+          'http://[::1]:8080/x': true,
+          'http://[::2]/x': false,
+        }
+      ),
+      (
+        'http://[::1]:8080',
+        {
+          'http://[::1]:8080/x': true,
+          'http://[::1]:80800/x': false,
+        }
+      ),
+      // A regular expression is the app's own rule, matched as it is.
+      (
+        RegExp(r'^https://api\.example\.com'),
+        {
+          'https://api.example.com/x': true,
+          'https://api.example.com.other.net/x': true,
+          'http://api.example.com/x': false,
+        }
+      ),
+    ];
+    for (final (entry, expected) in tables) {
+      final name = entry is RegExp ? 'RegExp ${entry.pattern}' : '$entry';
+      test('the entry $name selects its host only', () async {
+        await startHarness(
+          options: TracewayOptions(
+            remoteConfig: false,
+            propagateTraceHeaderUrls: [entry],
+          ),
+        );
+        final seen = <String, bool>{};
+        var index = 0;
+        final urls = expected.keys.toList();
+        final client = TracewayHttpClient(MockClient((request) async {
+          seen[urls[index]] = request.headers.containsKey('traceparent');
+          return http.Response('ok', 200);
+        }));
+        for (; index < urls.length; index++) {
+          await client.get(Uri.parse(urls[index]));
+        }
+        expect(seen, expected);
+      });
+    }
+
     test('dart:io requests carry it too, failures included', () async {
       final headers = <String, String?>{};
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

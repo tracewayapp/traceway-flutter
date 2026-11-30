@@ -547,12 +547,12 @@ final res = await client.get(Uri.parse('https://api.example.com/users'));
 
 `TracewayHttpClient()` without an argument wraps the default `http.Client`. That client sits on dart:io, so `captureNetwork` sees it too, but the SDK recognizes requests sent through `TracewayHttpClient` and records each one once, with one `traceparent`.
 
-**Connect requests to backend traces.** `propagateTraceHeaderUrls` lists the URLs whose requests carry a W3C `traceparent` header naming the request's client span, so the backend's spans join the app's trace in Traceway or any OpenTelemetry backend. A `String` matches URLs that start with it, a `RegExp` URLs it matches:
+**Connect requests to backend traces.** `propagateTraceHeaderUrls` lists the URLs whose requests carry a W3C `traceparent` header naming the request's client span, so the backend's spans join the app's trace in Traceway or any OpenTelemetry backend. A `String` matches URLs that start with it, and one that names a host (`https://api.example.com`) matches that host only, on any port: not `https://api.example.com.other.net`. A `RegExp` matches the URLs it matches:
 
 ```dart
 TracewayOptions(
   propagateTraceHeaderUrls: [
-    'https://api.example.com/',
+    'https://api.example.com',
     RegExp(r'^https://[a-z]+\.example\.com/'),
   ],
 )

@@ -2078,9 +2078,51 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   void forgetRequestSpan(String traceparent) =>
       guarded('trace header', () => _requestSpans.remove(traceparent));
 
-  static bool _urlMatches(Pattern pattern, String url) => pattern is String
-      ? url.startsWith(pattern)
-      : pattern.allMatches(url).isNotEmpty;
+  static final RegExp _schemePrefix = RegExp(r'^[A-Za-z][A-Za-z0-9+.-]*://');
+  static final RegExp _portThenPath = RegExp(r':[0-9]+(?:[/?#]|$)');
+
+  /// Whether [pattern], an entry of
+  /// [TracewayOptions.propagateTraceHeaderUrls], selects [url]. A `RegExp`
+  /// selects what it matches. A `String` is a prefix of the URL, and one
+  /// that names a host selects that host only: the header names the app's
+  /// trace, and `https://api.example.com` must not send it to
+  /// `https://api.example.com.other.net` or to
+  /// `https://api.example.com@other.host`.
+  static bool _urlMatches(Pattern pattern, String url) {
+    if (pattern is! String) return pattern.allMatches(url).isNotEmpty;
+    final scheme = _schemePrefix.matchAsPrefix(pattern)?.end;
+    // No host in it (`http`, `https://`): a plain prefix.
+    if (scheme == null || scheme == pattern.length) {
+      return url.startsWith(pattern);
+    }
+    // The scheme and the authority have no case; the rest has.
+    var authorityEnd = pattern.length;
+    for (var i = scheme; i < pattern.length; i++) {
+      if ('/?#'.contains(pattern[i])) {
+        authorityEnd = i;
+        break;
+      }
+    }
+    if (url.length < pattern.length ||
+        url.substring(0, authorityEnd).toLowerCase() !=
+            pattern.substring(0, authorityEnd).toLowerCase()) {
+      return false;
+    }
+    if (authorityEnd < pattern.length) {
+      return url.startsWith(pattern.substring(authorityEnd), authorityEnd);
+    }
+    // The entry ends inside the authority, so it names the whole host: the
+    // URL ends there, goes on with its path, query or fragment, or, when
+    // the entry names no port, with a port and then one of those.
+    if (url.length == authorityEnd || '/?#'.contains(url[authorityEnd])) {
+      return true;
+    }
+    final authority = pattern.substring(scheme);
+    final host = authority.substring(authority.lastIndexOf('@') + 1);
+    final hasPort =
+        host.startsWith('[') ? host.contains(']:') : host.contains(':');
+    return !hasPort && _portThenPath.matchAsPrefix(url, authorityEnd) != null;
+  }
 
   void recordNetworkEvent(NetworkEvent event) =>
       guarded('request', () => _recordNetworkEvent(event));
