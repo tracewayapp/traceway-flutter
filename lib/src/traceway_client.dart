@@ -2831,7 +2831,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   }
 
   /// Uploads what the last run left in the buffer for this session, within
-  /// the window, through the outbox so a failed upload is retried.
+  /// the window, through the outbox so a failed upload is retried. For a
+  /// destination that is paused after a refusal the outbox takes nothing:
+  /// they are dropped, as a live batch is.
   ///
   /// They are taken now and queued once the record whose trigger flushed
   /// them was sent, in the same turn: the queue sends its batches oldest

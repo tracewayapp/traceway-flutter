@@ -405,8 +405,9 @@ class TelemetryRouter {
     return Routed.buffer;
   }
 
-  /// An issue is written to disk before it is sent, when there is a disk:
-  /// the app may not live to see the answer.
+  /// An issue is written to disk before it is sent, when there is a disk
+  /// and its endpoint is not paused after a refusal: the app may not live
+  /// to see the answer.
   bool _persistIssue(ReadableLogRecord record) =>
       _isIssue(record) && persistIssue?.call(record) == true;
 

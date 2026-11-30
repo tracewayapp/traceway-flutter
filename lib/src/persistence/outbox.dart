@@ -95,7 +95,9 @@ bool isTransientFailure(int status) =>
 /// A batch the server refuses with a 401, 403 or 404 is dropped, and its
 /// destination is paused (see [RefusalGate]): the other batches for it stay
 /// on disk and are not sent before the pause is over, when the oldest of
-/// them shows whether the server takes them again.
+/// them shows whether the server takes them again. During the pause nothing
+/// is added for that destination: what is recorded then is dropped, an
+/// exception or a message like the rest.
 class Outbox {
   Outbox({
     required this.directory,
@@ -192,6 +194,10 @@ class Outbox {
     }
   }
 
+  /// Writes [record], an exception or a message, to the queue before it is
+  /// sent: the app may not live to see the answer. False when it was not
+  /// written (no disk, or its destination is paused after a refusal): the
+  /// caller then sends it the live way.
   bool persistLog(ReadableLogRecord record) {
     try {
       final body = OtlpLogRecordTransformer.transformLogRecords([record])
@@ -202,14 +208,19 @@ class Outbox {
     }
   }
 
+  /// Queues [body], a batch for the destination of [kind]; false when it
+  /// was not written. Not while that destination is paused after a refusal:
+  /// what is recorded during a pause is dropped, not kept for later.
   bool add(String kind, List<int> body) {
     final dir = directory;
+    final destination = destinations[kind];
     if (!_claimed ||
         _disposed ||
         dir == null ||
         body.isEmpty ||
         body.length > _maxBatchBytes ||
-        !destinations.containsKey(kind)) {
+        destination == null ||
+        gates.of(destination.url).paused) {
       return false;
     }
     try {

@@ -442,20 +442,43 @@ void main() {
       final clock = _Clock();
       final server = _Server(clock, (_) => 401);
       final outbox = _outbox(clock, server);
-      await _everyTenSeconds(clock, stored(outbox));
+      // Ten batches an earlier run left, and the queue sent every 10 s.
+      for (var i = 0; i < 10; i++) {
+        outbox.add('logs', utf8.encode('logs 00$i'));
+      }
+      await _everyTenSeconds(clock, (_) => outbox.drain());
       expect(server.at, _askedWhenRefused);
-      // The oldest batch on disk is the one each request carried.
+      // The oldest batch on disk is the one each request carried, and no
+      // refusal deleted a batch it was not the answer to.
       expect([
         for (final request in server.requests) utf8.decode(otlpBody(request)),
       ], [
-        'logs 000', 'logs 001', 'logs 002', 'logs 003', 'logs 004', 'logs 005',
-        // By now more than the 200 batches the queue keeps have waited.
-        'logs 167', 'logs 347',
+        'logs 000', 'logs 001', 'logs 002', 'logs 003', //
+        'logs 004', 'logs 005', 'logs 006', 'logs 007',
       ]);
-      // No refusal deleted a batch it was not the answer to: the queue is
-      // full.
-      expect(_left(outbox), hasLength(200));
-      expect(_left(outbox).last, 'logs 599');
+      expect(_left(outbox), ['logs 008', 'logs 009']);
+    });
+
+    test('nothing is written to the queue for a destination that is paused: '
+        'not an exception or a message, not a batch', () async {
+      final clock = _Clock();
+      final server = _Server(
+          clock, (request) => request.url.path.endsWith('/logs') ? 401 : 200);
+      final outbox = _outbox(clock, server);
+      outbox.add('logs', utf8.encode('before the pause'));
+      await OtlpLogExporter(_logs, outbox, server.client)
+          .export([_record('live')]);
+      // What the router asks before it sends an exception or a message: no
+      // means it goes the live way, where it is dropped.
+      expect(outbox.persistLog(_record('an exception')), isFalse);
+      expect(outbox.add('logs', utf8.encode('restored breadcrumbs')), isFalse);
+      // The spans have an endpoint of their own.
+      expect(outbox.add('traces', utf8.encode('spans')), isTrue);
+      expect(_left(outbox), ['before the pause', 'spans']);
+
+      clock.advance(const Duration(seconds: 60));
+      expect(outbox.add('logs', utf8.encode('after the pause')), isTrue);
+      expect(_left(outbox), ['after the pause', 'before the pause', 'spans']);
     });
 
     for (final status in [401, 403, 404]) {
@@ -510,10 +533,11 @@ void main() {
       expect(server.at, [0, 60, 65, 70]);
       expect(_left(outbox), isEmpty);
       clock.advance(const Duration(seconds: 119, milliseconds: 999));
-      await batch(2);
+      expect(outbox.add('logs', utf8.encode('too early')), isFalse);
+      await outbox.drain();
       expect(server.at, [0, 60, 65, 70]);
       clock.advance(const Duration(milliseconds: 1));
-      await outbox.drain();
+      await batch(2);
       expect(server.at, [0, 60, 65, 70, 190]);
       expect(_left(outbox), isEmpty);
       // Taken at 190: refused again, the pause is a minute.
@@ -639,14 +663,17 @@ void main() {
     Future<(TracewayClient, _Server)> start(
       _Clock clock, {
       required List<String> refused,
+      bool Function()? refusing,
       int status = 401,
       Directory? legacy,
       TracewayOptions options = const TracewayOptions(remoteConfig: false),
     }) async {
       final server = _Server(
           clock,
-          (request) =>
-              refused.contains(request.url.pathSegments.last) ? status : 200);
+          (request) => refused.contains(request.url.pathSegments.last) &&
+                  (refusing == null || refusing())
+              ? status
+              : 200);
       final client = await TracewayClient.initializeForTest(
         null,
         options,
@@ -662,16 +689,43 @@ void main() {
       return (client, server);
     }
 
-    /// The batches in the client's disk queue.
-    int queued() {
+    /// The log records in the client's disk queue: the text of each, or
+    /// else its event name.
+    List<String> queued() {
       final outbox = Directory('${dir.path}/outbox');
-      return outbox.existsSync()
-          ? outbox.listSync().where((f) => f.path.endsWith('.pb')).length
-          : 0;
+      if (!outbox.existsSync()) return [];
+      final files = [
+        for (final file in outbox.listSync().whereType<File>())
+          if (file.path.endsWith('.logs.pb')) file,
+      ]..sort((a, b) => a.path.compareTo(b.path));
+      return [
+        for (final file in files)
+          for (final resource in proto.ExportLogsServiceRequest.fromBuffer(
+                  file.readAsBytesSync())
+              .resourceLogs)
+            for (final scope in resource.scopeLogs)
+              for (final record in scope.logRecords)
+                record.body.stringValue.isNotEmpty
+                    ? record.body.stringValue
+                    : record.eventName,
+      ];
     }
 
+    /// A logs batch of one record that says [text].
+    List<int> batchOf(String text) =>
+        proto.ExportLogsServiceRequest(resourceLogs: [
+          proto.ResourceLogs(scopeLogs: [
+            proto.ScopeLogs(logRecords: [
+              proto.LogRecord(
+                  eventName: 'message',
+                  body: proto.AnyValue(stringValue: text)),
+            ]),
+          ]),
+        ]).writeToBuffer();
+
     test('a refused token: one request for the logs and one for the metrics, '
-        'then none for a minute; an exception waits on disk', () async {
+        'then none for a minute; an exception or a message of the pause is '
+        'not written to the disk queue', () async {
       final clock = _Clock();
       final (client, server) =
           await start(clock, refused: ['logs', 'metrics']);
@@ -681,29 +735,120 @@ void main() {
       await client.flush();
       expect((asked('logs'), asked('metrics')), (1, 1));
 
-      // An exception is written to the disk queue before it is sent: it is
-      // kept there, and nothing is asked.
+      // What is recorded during the pause is dropped, exceptions and
+      // messages too: nothing is asked, and nothing is kept for later.
       for (var i = 0; i < 3; i++) {
         clock.advance(const Duration(seconds: 10));
         client.captureException(StateError('boom $i'), StackTrace.current);
+        client.captureMessage('message $i');
         client.recordCount('cart.add');
         await client.flush();
       }
       expect((asked('logs'), asked('metrics')), (1, 1));
-      expect(queued(), 3);
+      expect(queued(), isEmpty);
 
-      // After the minute one batch is the probe: refused, it goes, and the
-      // others wait for two minutes.
+      // After the minute an exception is written to the queue before it is
+      // sent, as ever: refused, it goes, and the pause is two minutes.
       clock.advance(const Duration(seconds: 30));
+      client.captureException(StateError('after a minute'), StackTrace.current);
+      expect(queued(), ['exception']);
       client.recordCount('cart.add');
       await client.flush();
       expect((asked('logs'), asked('metrics')), (2, 2));
-      expect(queued(), 2);
+      expect(queued(), isEmpty);
       clock.advance(const Duration(seconds: 119));
+      client.captureException(StateError('too early'), StackTrace.current);
       client.recordCount('cart.add');
       await client.flush();
       expect((asked('logs'), asked('metrics')), (2, 2));
-      expect(queued(), 2);
+      expect(queued(), isEmpty);
+    });
+
+    test('batches queued before the pause wait on disk through it and are '
+        'sent once the server takes uploads; an exception and a message of '
+        'the pause are not added to them', () async {
+      // What an earlier run left in the queue.
+      const auth = {'Authorization': 'Bearer tok'};
+      final earlier = Outbox(
+        directory: Directory('${dir.path}/outbox'),
+        destinations: {
+          'logs': OtlpDestination(_logs.url, auth),
+          'traces': OtlpDestination(_traces.url, auth),
+        },
+        httpClient: MockClient((_) async => http.Response('', 200)),
+      )..claim();
+      expect(earlier.add('logs', batchOf('stored 1')), isTrue);
+      expect(earlier.add('logs', batchOf('stored 2')), isTrue);
+      earlier.dispose();
+
+      final clock = _Clock();
+      var refusing = true;
+      // Nothing else of this client goes to the logs endpoint.
+      final (client, server) = await start(
+        clock,
+        refused: ['logs'],
+        refusing: () => refusing,
+        options: const TracewayOptions(
+            remoteConfig: false, captureMetrics: false, sessions: false),
+      );
+      // The oldest batch is refused and goes; the other waits.
+      await client.flush();
+      expect(server.asked, ['logs']);
+      expect(queued(), ['stored 2']);
+
+      clock.advance(const Duration(seconds: 10));
+      client.captureException(StateError('boom'), StackTrace.current);
+      client.captureMessage('a message');
+      await client.flush();
+      expect(server.asked, ['logs']);
+      expect(queued(), ['stored 2']);
+
+      refusing = false;
+      clock.advance(const Duration(seconds: 50));
+      await client.flush();
+      expect(server.asked, ['logs', 'logs']);
+      expect(queued(), isEmpty);
+      final sent = proto.ExportLogsServiceRequest.fromBuffer(
+          otlpBody(server.requests.last));
+      expect(
+          sent.resourceLogs.single.scopeLogs.single.logRecords.single.body
+              .stringValue,
+          'stored 2');
+    });
+
+    test('breadcrumbs restored after a restart are not written to the disk '
+        'queue during a pause, nor is the exception that asks for them',
+        () async {
+      const options =
+          TracewayOptions(remoteConfig: false, captureMetrics: false);
+      final clock = _Clock();
+      var (client, _) = await start(clock, refused: [], options: options);
+      for (var i = 0; i < 3; i++) {
+        client.recordLog('breadcrumb $i');
+      }
+      // The buffer is saved, and the next start of the session restores it.
+      await client.flush();
+      expect(File('${dir.path}/buffer.json').existsSync(), isTrue);
+      await TracewayClient.resetForTest();
+
+      final (restarted, server) =
+          await start(clock, refused: ['logs'], options: options);
+      client = restarted;
+      // The first record of this run is refused, and the pause begins: the
+      // restored breadcrumbs are still in the buffer.
+      await client.flush();
+      expect(server.asked, ['logs']);
+      expect(queued(), isEmpty);
+
+      clock.advance(const Duration(seconds: 10));
+      client.captureException(StateError('boom'), StackTrace.current);
+      await client.flush();
+      expect(server.asked, ['logs']);
+      expect(queued(), isEmpty);
+      // They were taken for the exception: they are not written later.
+      clock.advance(const Duration(seconds: 50));
+      await client.flush();
+      expect(queued(), isEmpty);
     });
 
     test('refused logs do not pause the metrics', () async {

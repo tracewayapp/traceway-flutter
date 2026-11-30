@@ -48,6 +48,11 @@ void main() {
         contains('(a 401, 403 or 404) is not asked again with every batch: '
             'uploads to that endpoint pause for 1 minute, then for 2, 4, 8, '
             '16 and 30 minutes while it keeps refusing'));
+    expect(
+        readme,
+        contains('What is collected during a pause is dropped, exceptions '
+            'and messages included; batches already queued on disk wait '
+            'there'));
   });
 
   test('a segment is not said to be a few kilobytes of JSON', () {
