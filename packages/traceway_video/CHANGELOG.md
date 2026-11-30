@@ -1,4 +1,6 @@
-## 2.1.0 — unreleased
+## 2.1.0 — 2026-11-30
+
+- Compatible with traceway 2.1.0.
 
 - First release: video session replay, moved out of the `traceway` package. Add `traceway_video`
   and call `TracewayVideo.register()` before `Traceway.run` to record `TracewayScreenCaptureMode.video`; the core
