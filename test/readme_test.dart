@@ -2,6 +2,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:traceway/src/core/refusal_gate.dart';
 import 'package:traceway/src/replay/collection_budget.dart';
 import 'package:traceway/src/wireframe/capture_pacer.dart';
 import 'package:traceway/src/wireframe/wireframe_capture.dart';
@@ -35,6 +36,18 @@ void main() {
     expect(readme, isNot(contains('a session encodes at most 4 MiB')));
     expect(readme, isNot(contains('4 MiB of pictures per session, counted')));
     expect(wireframe, isNot(contains('each encoded byte counts')));
+  });
+
+  test('the pauses after a refused token: 1 minute, doubling to 30', () {
+    expect(refusedPauseMs, 60 * 1000);
+    expect(refusedPauseMaxMs, 30 * 60 * 1000);
+    expect([401, 403, 404, 400, 413, 422, 429, 500].where(isRefusal),
+        [401, 403, 404]);
+    expect(
+        readme,
+        contains('(a 401, 403 or 404) is not asked again with every batch: '
+            'uploads to that endpoint pause for 1 minute, then for 2, 4, 8, '
+            '16 and 30 minutes while it keeps refusing'));
   });
 
   test('a segment is not said to be a few kilobytes of JSON', () {

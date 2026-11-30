@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 
+import '../core/refusal_gate.dart';
 import '../core/timed_post.dart';
 import '../guarded.dart';
 
@@ -76,7 +77,10 @@ List<int> _encodeBody(Map<String, Object?> body) =>
     gzip.encode(JsonUtf8Encoder().convert(body));
 
 const List<int> _defaultRetryDelaysMs = [5000, 30000, 120000];
-const Set<int> _permanentFailures = {400, 401, 403, 404, 413, 422};
+
+/// The server refuses this one batch for good: it is dropped, and the next
+/// is sent. A 401, 403 or 404 refuses them all: see [RefusalGate].
+const Set<int> _permanentFailures = {400, 413, 422};
 const int _defaultMaxQueuedBytes = 10 * 1024 * 1024;
 
 /// Sends replay clips to the dedicated, non-OpenTelemetry recordings
@@ -84,6 +88,11 @@ const int _defaultMaxQueuedBytes = 10 * 1024 * 1024;
 /// then dropped, so a server that keeps rejecting them cannot grow memory.
 /// What waits is bounded by [maxQueuedBytes] too: a device that streams
 /// while offline drops its oldest segments.
+///
+/// After a 401, 403 or 404 (a wrong or revoked token, a wrong address) the
+/// transport pauses, for a minute at first and up to 30 minutes while the
+/// server keeps refusing: what waits is given up with the refused batch,
+/// and so is every segment handed over during the pause, without a request.
 class RecordingsTransport {
   RecordingsTransport({
     required this.url,
@@ -92,8 +101,10 @@ class RecordingsTransport {
     List<int>? retryDelaysMs,
     this.maxQueuedBytes = _defaultMaxQueuedBytes,
     this.onFailed,
+    RefusalGate? gate,
   })  : _http = httpClient ?? http.Client(),
-        _retryDelaysMs = retryDelaysMs ?? _defaultRetryDelaysMs;
+        _retryDelaysMs = retryDelaysMs ?? _defaultRetryDelaysMs,
+        _gate = gate ?? RefusalGate(url);
 
   final String url;
   final String token;
@@ -101,8 +112,13 @@ class RecordingsTransport {
   final List<int> _retryDelaysMs;
   final int maxQueuedBytes;
 
+  /// The pause of [url] after it refused a batch: the client's gate for
+  /// that URL, or one of this transport's own.
+  final RefusalGate _gate;
+
   /// Called when segments were given up: dropped from a full queue,
-  /// rejected by the server, or out of retries.
+  /// rejected by the server (or handed over while it is paused after a
+  /// refusal), or out of retries.
   final void Function()? onFailed;
   final List<_Batch> _queue = [];
   int _queuedBytes = 0;
@@ -145,6 +161,11 @@ class RecordingsTransport {
   void send(List<RecordingSegment> segments) {
     if (segments.isEmpty) return;
     final batch = _Batch(segments);
+    // Paused after a refusal: given up as the refused batch was.
+    if (_gate.paused) {
+      _failed(batch);
+      return;
+    }
     _queue.add(batch);
     _queuedBytes += batch.bytes;
     while (_queuedBytes > maxQueuedBytes && _queue.length > 1) {
@@ -228,8 +249,17 @@ class RecordingsTransport {
     } catch (_) {
       return _retryDelay(batch, null);
     }
+    _gate.answered(response.statusCode);
     if (response.statusCode >= 200 && response.statusCode < 300) {
       sentSegments += batch.segments.length;
+      return null;
+    }
+    if (isRefusal(response.statusCode)) {
+      // What waits would be refused as well: it goes with this batch.
+      _failed(batch);
+      _queue.forEach(_failed);
+      _queue.clear();
+      _queuedBytes = 0;
       return null;
     }
     if (_permanentFailures.contains(response.statusCode)) {

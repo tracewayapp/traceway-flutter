@@ -7,6 +7,7 @@ import 'package:dartastic_opentelemetry/proto/opentelemetry_proto_dart.dart'
 import 'package:http/http.dart' as http;
 
 import '../core/endpoints.dart';
+import '../core/refusal_gate.dart';
 import '../core/timed_post.dart';
 import '../otel/events.dart';
 import '../sdk_version.dart';
@@ -31,15 +32,27 @@ const List<Duration> liveRetryDelays = [
 /// How long one OTLP request may take. Past it the request is aborted.
 const Duration otlpTimeout = Duration(seconds: 10);
 
+/// What [postOtlp] returns for a request it did not make, to a destination
+/// that is paused after a refusal. Not a transient failure: the batch is
+/// dropped like a refused one, not kept for later.
+const int statusPaused = -1;
+
 /// Posts one OTLP/HTTP protobuf request to [destination], gzipped, trying
 /// again after each of [retryDelays] while the failure may pass. Returns the
 /// last status code, 0 when no answer came.
+///
+/// With a [gate], the destination's, nothing is sent while it is paused
+/// after a refusal (a 401, 403 or 404): the result is [statusPaused], also
+/// for a request that waited for its next attempt when the pause began.
+/// The gate is told every answer.
 Future<int> postOtlp(
   http.Client client,
   OtlpDestination destination,
   List<int> body, {
   List<Duration> retryDelays = const [],
+  RefusalGate? gate,
 }) async {
+  if (gate != null && gate.paused) return statusPaused;
   final compressed = gzip.encode(body);
   var status = 0;
   for (var attempt = 0;; attempt++) {
@@ -60,10 +73,12 @@ Future<int> postOtlp(
     } catch (_) {
       status = 0;
     }
+    gate?.answered(status);
     if (!isTransientFailure(status) || attempt >= retryDelays.length) {
       return status;
     }
     await Future<void>.delayed(retryDelays[attempt]);
+    if (gate != null && gate.paused) return statusPaused;
   }
 }
 
@@ -76,20 +91,32 @@ bool isTransientFailure(int status) =>
 /// failed-export cycle. Bounded in count and age so an unreachable server
 /// cannot fill the device. One outbox per set of destinations, in its own
 /// directory, so batches queued for one receiver never go to another.
+///
+/// A batch the server refuses with a 401, 403 or 404 is dropped, and its
+/// destination is paused (see [RefusalGate]): the other batches for it stay
+/// on disk and are not sent before the pause is over, when the oldest of
+/// them shows whether the server takes them again.
 class Outbox {
   Outbox({
     required this.directory,
     required this.destinations,
     http.Client? httpClient,
+    RefusalGates? gates,
     this.admitLog,
     this.admitSpans,
-  }) : _http = httpClient ?? http.Client();
+  })  : _http = httpClient ?? http.Client(),
+        gates = gates ?? RefusalGates();
 
   final Directory? directory;
 
   /// By kind: `logs`, `traces`.
   final Map<String, OtlpDestination> destinations;
   final http.Client _http;
+
+  /// The pauses of the destinations after a refusal, by URL: shared with
+  /// the live exporters in front of this queue, and with the client's
+  /// other queue when both send to one endpoint.
+  final RefusalGates gates;
 
   /// Whether a stored log record, by its event name, may still leave,
   /// checked when its batch is sent: the kill switch or a rule may have
@@ -312,14 +339,21 @@ class Outbox {
       ...failed,
     ]) {
       if (_disposed) return false;
+      final kind = file.path.endsWith('.traces.pb') ? 'traces' : 'logs';
+      final destination = destinations[kind];
+      final gate = destination == null ? null : gates.of(destination.url);
+      // The destination refused a batch (a 401, 403 or 404) and is paused:
+      // this one stays on disk, unsent, for a drain after the pause.
+      if (gate != null && gate.paused) {
+        retry = true;
+        continue;
+      }
       final List<int> body;
       try {
         body = await file.readAsBytes();
       } on PathNotFoundException {
         continue;
       }
-      final kind = file.path.endsWith('.traces.pb') ? 'traces' : 'logs';
-      final destination = destinations[kind];
       final admitted = _admitted(kind, body);
       if (admitted == null) {
         // Nothing in it may leave any more: done without sending.
@@ -331,9 +365,15 @@ class Outbox {
       }
       final status = destination == null
           ? 400
-          : await postOtlp(_http, destination, admitted);
+          : await postOtlp(_http, destination, admitted, gate: gate);
+      if (status == statusPaused) {
+        // Paused while the batch was read, by a live export's refusal.
+        retry = true;
+        continue;
+      }
       if (!isTransientFailure(status)) {
-        // Delivered, or rejected for good: either way it is done.
+        // Delivered, or rejected for good: either way it is done. A refused
+        // batch goes too; the pause keeps the others of its destination.
         answered = answered || destination != null;
         failuresInARow = 0;
         _failed.remove(file.path);
@@ -425,7 +465,9 @@ mixin _InFlight {
 
 /// Sends log records as OTLP/HTTP protobuf to one destination, at exactly
 /// its URL. A batch that fails for a reason that may pass goes to the
-/// [Outbox] instead of being lost.
+/// [Outbox] instead of being lost. After a 401, 403 or 404 the destination
+/// is paused (see [RefusalGate]): the batches of the pause are dropped
+/// without a request, as the refused one was.
 class OtlpLogExporter with _InFlight implements LogRecordExporter {
   OtlpLogExporter(this._destination, this._outbox, this._http, {this.admit});
 
@@ -448,6 +490,9 @@ class OtlpLogExporter with _InFlight implements LogRecordExporter {
               if (admit(record.eventName)) record,
           ];
     if (records.isEmpty) return ExportResult.success;
+    final gate = _outbox.gates.of(_destination.url);
+    // Paused after a refusal: dropped as a refused batch is, unencoded.
+    if (gate.paused) return ExportResult.success;
     final List<int> body;
     try {
       body =
@@ -457,7 +502,7 @@ class OtlpLogExporter with _InFlight implements LogRecordExporter {
     }
     return _track(() async {
       final status = await postOtlp(_http, _destination, body,
-          retryDelays: liveRetryDelays);
+          retryDelays: liveRetryDelays, gate: gate);
       if (isTransientFailure(status)) _outbox.add('logs', body);
       return ExportResult.success;
     }());
@@ -484,6 +529,9 @@ class OtlpSpanExporter with _InFlight implements SpanExporter {
   @override
   Future<void> export(List<Span> spans) async {
     if (spans.isEmpty || admit?.call() == false) return;
+    final gate = _outbox.gates.of(_destination.url);
+    // Paused after a refusal: dropped as a refused batch is, unencoded.
+    if (gate.paused) return;
     final List<int> body;
     try {
       body = OtlpSpanTransformer.transformSpans(spans).writeToBuffer();
@@ -492,7 +540,7 @@ class OtlpSpanExporter with _InFlight implements SpanExporter {
     }
     await _track(() async {
       final status = await postOtlp(_http, _destination, body,
-          retryDelays: liveRetryDelays);
+          retryDelays: liveRetryDelays, gate: gate);
       if (isTransientFailure(status)) _outbox.add('traces', body);
     }());
   }

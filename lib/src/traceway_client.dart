@@ -17,6 +17,7 @@ import 'core/endpoints.dart';
 import 'core/ids.dart';
 import 'core/matcher.dart';
 import 'core/merge.dart';
+import 'core/refusal_gate.dart';
 import 'core/ring_buffer.dart';
 import 'core/settings.dart';
 import 'core/trigger_engine.dart';
@@ -95,6 +96,7 @@ class TracewayTestOverrides {
     this.collectionHealthDelayMs,
     this.networkInterfaces,
     this.startGate,
+    this.now,
   });
 
   final LogRecordExporter? logExporter;
@@ -127,6 +129,10 @@ class TracewayTestOverrides {
   /// before it starts: what the app does in the first moments after
   /// `Traceway.run`, while the SDK reads its state.
   final Future<void>? startGate;
+
+  /// The clock the pauses after a refused upload are measured on, in ms
+  /// since the epoch.
+  final int Function()? now;
 }
 
 class TracewayClient with WidgetsBindingObserver implements RouterHooks {
@@ -190,11 +196,14 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     _triggers = TriggerEngine(random: _overrides?.random);
     _triggers.setTriggers(settings.triggers);
     _http = _overrides?.httpClient ?? http.Client();
+    _gates = RefusalGates(now: _overrides?.now);
+    final recordingsUrl = _endpoints?.recordings ?? '';
     _recordings = RecordingsTransport(
-      url: _endpoints?.recordings ?? '',
+      url: recordingsUrl,
       token: _token ?? '',
       httpClient: _http,
       onFailed: _scheduleHealth,
+      gate: _gates.of(recordingsUrl),
     );
     // A streamed segment must leave before the frame ring buffer wraps.
     final ringMs =
@@ -216,6 +225,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       send: _sendMetrics,
       store: () => _store,
       storageScope: _routes.metrics.key,
+      gate: _gates.of(_routes.metrics.url),
       scopeName: tracewaySdkName,
       scopeVersion: tracewaySdkVersion,
       dimensions: _options.metricDimensions,
@@ -275,6 +285,10 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   late final RingBuffer<TelemetryItem> _buffer;
   late final TriggerEngine _triggers;
   late final http.Client _http;
+
+  /// The pauses of the endpoints that refused an upload, by URL: every
+  /// sender of this client asks here before it posts.
+  late final RefusalGates _gates;
   late final RecordingsTransport _recordings;
   late final ReplayController _replay;
   late final bool _videoSupported;
@@ -926,6 +940,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
               'traces': OtlpDestination(endpoints.traces, _tracewayAuth),
             },
             httpClient: _http,
+            gates: _gates,
             admitLog: admitLog,
             admitSpans: admitSpans,
           );
@@ -939,6 +954,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
             directory: dir(externalName ?? 'outbox'),
             destinations: {'logs': routes.logs, 'traces': routes.traces},
             httpClient: _http,
+            gates: _gates,
             admitLog: admitLog,
             admitSpans: admitSpans,
           );
@@ -1129,7 +1145,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   }
 
   /// Hand the old report directly to its OTLP destination. It already has
-  /// durable storage of its own, and stays there across transient failures.
+  /// durable storage of its own, and stays there across transient failures,
+  /// and while the destination is paused after a refusal.
   Future<bool> _deliverLegacy(LegacyReport report) async {
     final destination = _routes.traceway;
     if (_shutdown || destination == null) return false;
@@ -1174,7 +1191,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       return await injected.export([record]) == ExportResult.success;
     }
     final body = OtlpLogRecordTransformer.transformLogRecords([record]).writeToBuffer();
-    final status = await postOtlp(_http, destination, body);
+    final status = await postOtlp(_http, destination, body,
+        gate: _gates.of(destination.url));
     return status >= 200 && status < 300;
   }
 

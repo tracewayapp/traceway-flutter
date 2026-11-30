@@ -7,6 +7,7 @@ import 'package:fixnum/fixnum.dart';
 
 import '../core/control_state.dart';
 import '../core/ids.dart';
+import '../core/refusal_gate.dart';
 import '../guarded.dart';
 import '../persistence/state_store.dart';
 import 'aggregator.dart';
@@ -62,8 +63,9 @@ const int _maxDimensionLength = 64;
 const String _defaultUserKey = 'metricsUser';
 const int _dayMs = 86400000;
 
-/// Rejections a second attempt would get too.
-const List<int> _permanentStatuses = [400, 401, 403, 413, 422];
+/// Rejections a second attempt would get too. A 401, 403 or 404 also pauses
+/// the uploads (see [RefusalGate]).
+const List<int> _permanentStatuses = [400, 401, 403, 404, 413, 422];
 final RegExp _customName = RegExp(r'^[a-z][a-z0-9_.]{0,62}$');
 final RegExp _reservedPrefix = RegExp(r'^(browser|app|traceway|custom)\.');
 final RegExp _globalDimensionKey = RegExp(r'^[a-z][a-z0-9_]{0,31}$');
@@ -82,6 +84,12 @@ typedef MetricsSend = Future<int> Function(List<int> body);
 /// app went to the background, waits in the state store and is resent once,
 /// after the next upload that works or on the next start. The server drops
 /// a resend it already has by its batch id.
+///
+/// After a 401, 403 or 404 (a wrong or revoked token, a wrong address) the
+/// uploads pause, for a minute at first and up to 30 minutes while the
+/// server keeps refusing: what is collected in the pause is dropped without
+/// a request, as the refused payload was, and what waits for its resend
+/// goes on waiting.
 class MetricsRecorder {
   MetricsRecorder({
     required this.control,
@@ -97,11 +105,13 @@ class MetricsRecorder {
     Random? random,
     bool deferUntilStart = false,
     String storageScope = '',
+    RefusalGate? gate,
   })  : _userKey = storageScope.isEmpty
             ? _defaultUserKey
             : '$_defaultUserKey:$storageScope',
         _now = now ?? (() => DateTime.now().millisecondsSinceEpoch),
         _random = random ?? Random.secure(),
+        _gate = gate ?? RefusalGate('the metrics endpoint', now: now),
         _ready = !deferUntilStart {
     _aggregator = MetricAggregator(now: _now);
     _pending = PendingMetrics(store, now: _now, scope: storageScope);
@@ -124,6 +134,10 @@ class MetricsRecorder {
   final String _userKey;
   final int Function() _now;
   final Random _random;
+
+  /// The pause of the endpoint [send] posts to after it refused a payload:
+  /// the client's gate for that URL, or one of this recorder's own.
+  final RefusalGate _gate;
 
   /// Observations made before [start], while there is no session, no
   /// settings from disk and no installation id yet: the cold start, the
@@ -427,6 +441,9 @@ class MetricsRecorder {
   /// A payload over the server's body limit is sent as two; only a single
   /// cell that is too large is dropped.
   Future<void> _sendBatch(MetricBatch batch, bool final_) async {
+    // Paused after a refusal: dropped as the refused payload was, without a
+    // request and without a place among the payloads waiting for a resend.
+    if (_gate.paused) return;
     final all = resource();
     final id = _batchId();
     final attrs = <String, Object>{
@@ -477,17 +494,21 @@ class MetricsRecorder {
   }
 
   Future<int> _attempt(List<int> body) async {
+    var status = 0;
     try {
-      return await send(body);
+      status = await send(body);
     } catch (_) {
-      return 0;
+      // No answer.
     }
+    _gate.answered(status);
+    return status;
   }
 
   /// The one retry of each waiting payload. It is forgotten before it is
   /// sent, whatever the answer will be.
   void _resend() {
-    if (control.metrics == null) return;
+    // Not into a pause: a payload has this one attempt.
+    if (control.metrics == null || _gate.paused) return;
     final pending =
         guardedOr('metrics resend', const <PendingPayload>[],
             () => _pending.take(_inFlight));
