@@ -1,3 +1,8 @@
+## 2.2.0 — 2026-12-04
+
+- **Session replay is on by default**: `TracewayOptions.screenCapture` now defaults to `true`, as replay does in the browser and React Native SDKs. `screenCapture` is a ceiling, so an app that left it unset could never record replay, even under a Data Collection rule that streams every session; such a rule now applies to it. Frames stay on the device: replay leaves it as the clip of a captured exception (up to the last 30 seconds, at most one every 5 seconds and 20 a session), or while a capture, trigger or rule streams it. Recording costs capture work on the device even when nothing is uploaded. Standalone mode (no token) records nothing.
+- To keep replay off, pass `screenCapture: false`; no rule, capture or trigger can turn it back on.
+
 ## 2.1.0 — 2026-11-30
 
 Session replay as a wireframe, OpenTelemetry export, remote collection rules, crash safety. See the sections below.
