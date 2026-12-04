@@ -19,7 +19,6 @@ void main() {
     token: _token,
     baseUrl: _url.isEmpty ? null : _url,
     options: const TracewayOptions(
-      screenCapture: true,
       debug: true,
       version: '1.0.0',
       sampleRate: 1.0,

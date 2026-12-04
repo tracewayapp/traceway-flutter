@@ -10,7 +10,7 @@ The token is on the project's **Connection** page in the dashboard; it sends to 
 (`https://cloud.tracewayapp.com`). For a self-hosted server add `--dart-define=TRACEWAY_URL=https://your-server`.
 Without a token the app runs without Traceway and prints how to set it.
 
-It starts the SDK with `Traceway.run`, `screenCapture: true` (wireframe replay) and `debug: true`, and attaches
+It starts the SDK with `Traceway.run` and `debug: true` (wireframe replay is on by default), and attaches
 `Traceway.navigatorObserver`. The buttons:
 
 | Button | What reaches Traceway |

@@ -9,10 +9,14 @@ class TracewayOptions {
   /// Share of exceptions and messages that are reported (0.0 - 1.0).
   final double sampleRate;
 
-  /// Record the screen. By default the last frames stay on the device and
-  /// leave only as the clip of an exception; a capture or trigger that asks
-  /// for replay, or a rule, streams the session as segments while it lasts.
-  /// [screenCaptureMode] picks video or a wireframe.
+  /// Record the screen; on by default. The last frames stay on the device
+  /// and leave only as the clip of an exception; a capture or trigger that
+  /// asks for replay, or a rule, streams the session as segments while it
+  /// lasts. [screenCaptureMode] picks video or a wireframe.
+  ///
+  /// This is a ceiling: remote settings can turn replay off but never on.
+  /// `screenCapture: false` turns replay off entirely, and no rule, capture
+  /// or trigger can turn it back on.
   final bool screenCapture;
 
   /// How [screenCapture] records: [TracewayScreenCaptureMode.wireframe]
@@ -234,7 +238,7 @@ class TracewayOptions {
 
   const TracewayOptions({
     this.sampleRate = 1.0,
-    this.screenCapture = false,
+    this.screenCapture = true,
     this.screenCaptureMode = TracewayScreenCaptureMode.wireframe,
     this.replayImages = TracewayImagePolicy.always,
     this.isUnmeteredNetwork,

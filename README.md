@@ -13,7 +13,7 @@
 
 # Traceway Flutter SDK
 
-Error tracking, session context and session replay for Flutter apps, built on the standard [OpenTelemetry](https://opentelemetry.io) SDK for Dart. Exceptions arrive with full stack traces, the breadcrumbs that led up to them and, with `screenCapture: true`, the last seconds of session replay.
+Error tracking, session context and session replay for Flutter apps, built on the standard [OpenTelemetry](https://opentelemetry.io) SDK for Dart. Exceptions arrive with full stack traces, the breadcrumbs that led up to them and the last seconds of session replay.
 
 [Traceway](https://tracewayapp.com) is a completely open-source error tracking platform. You can [self-host](https://docs.tracewayapp.com/server) it or use [Traceway Cloud](https://tracewayapp.com).
 
@@ -96,7 +96,6 @@ void main() {
   Traceway.run(
     token: const String.fromEnvironment('TRACEWAY_TOKEN'),
     options: const TracewayOptions(
-      screenCapture: true,
       version: '1.0.0',
     ),
     child: const MyApp(),
@@ -119,7 +118,7 @@ MaterialApp(
 
 With go_router: `GoRouter(observers: [Traceway.navigatorObserver], routes: [...])`.
 
-That's it. All uncaught exceptions are captured automatically, and with `screenCapture: true` each one comes with a wireframe replay of the seconds before it.
+That's it. All uncaught exceptions are captured automatically, and each one comes with a wireframe replay of the seconds before it. Session replay is on by default; `screenCapture: false` turns it off (see [Session replay](#session-replay)).
 
 The token is on the project's **Connection** page in the dashboard. It goes to Traceway Cloud (`https://cloud.tracewayapp.com`); for a self-hosted server pass its URL as well, `baseUrl: const String.fromEnvironment('TRACEWAY_URL')` with `--dart-define=TRACEWAY_URL=https://traceway.your-company.com`. Without the observer the SDK still records errors, taps and replay, but no screen names (with `debug: true` it says so once). To send logs, traces and metrics to another OpenTelemetry provider as well, or only there, see [Send telemetry to another OpenTelemetry provider](#send-telemetry-to-another-opentelemetry-provider).
 
@@ -275,7 +274,7 @@ Replay uploads are bounded per session: 50 MiB and 10,000 events (a video clip i
 
 The SDK polls the server over [OpAMP](https://opentelemetry.io/docs/specs/opamp/) (plain HTTP: at start, at the interval the server sets (5 minutes by default, 60 seconds while a capture targets the device), when the app returns to the foreground and a poll is due, and about 2 seconds after an attribute changes or a new session starts, so a rule targeting an attribute applies soon) and applies the collection settings you define under **Project → Data Collection** in the dashboard: signal modes and sample rates, buffer sizes, extra triggers (for example "flush when `checkout_failed` happens twice in a minute"), replay settings (`replay.captureMode`, `replay.maskAllInputs`, `replay.images`) and on-demand captures of one user or device.
 
-- The `capture*` options, `screenCapture`, `replayImages` and `sessions` are **ceilings**. Remote settings can lower what is collected but never raise it: with `captureNetwork: false` no rule can turn network capture on, and without `screenCapture: true` nothing is recorded. `sampleRate`, `baselineSampleRate`, `recordAllSessions` and `screenCaptureMode` are defaults: a rule can change them in either direction.
+- The `capture*` options, `screenCapture`, `replayImages` and `sessions` are **ceilings**. Remote settings can lower what is collected but never raise it: with `captureNetwork: false` no rule can turn network capture on, and with `screenCapture: false` no rule, capture or trigger can record replay. `sampleRate`, `baselineSampleRate`, `recordAllSessions` and `screenCaptureMode` are defaults: a rule can change them in either direction.
 - The last applied settings are cached on disk, so the next start applies them before its first poll answers.
 - Set `remoteConfig: false` to never poll. Standalone (no token) the SDK never polls either.
 
@@ -287,7 +286,6 @@ The SDK polls the server over [OpAMP](https://opentelemetry.io/docs/specs/opamp/
 Traceway.run(
   token: const String.fromEnvironment('TRACEWAY_TOKEN'),
   options: const TracewayOptions(
-    screenCapture: true,
     remoteConfig: false,
     collection: {
       'signals': {'network': {'mode': 'stream'}},
@@ -392,7 +390,7 @@ Traceway.setRoute(routeFromParams('/teams/acme/users/42', {'team': 'acme', 'id':
 
 ## Session replay
 
-With `screenCapture: true` the SDK records the screen, in one of two modes:
+The SDK records the screen by default (`screenCapture` is `true`), in one of two modes:
 
 | Mode | What it records | Platforms |
 |------|-----------------|-----------|
@@ -400,6 +398,14 @@ With `screenCapture: true` the SDK records the screen, in one of two modes:
 | `TracewayScreenCaptureMode.video` | the app's pixels, as MP4; needs the [`traceway_video` add-on](#video-replay-add-on) | Android, iOS, macOS (a hardware encoder) |
 
 Nothing is uploaded unless an exception is captured or a capture or a rule streams replay. The last frames stay on the device in a ring of `maxBufferFrames` frames (150); an exception uploads the replay of up to the last 30 seconds (the replay `lookbackSeconds` of the built-in trigger), cut to the frames the ring holds, as its clip, linked by its id, so a clip can never be longer than the frame buffer. While a capture streams, the session is uploaded as consecutive segments, each shorter than the frame buffer; every wireframe segment starts with a full snapshot, so it plays on its own.
+
+Recording still costs capture work on the device even when nothing is uploaded (the figures are under [Testing](#testing)). To turn replay off, pass `screenCapture: false`: nothing is recorded, and since `screenCapture` is a ceiling, no rule, capture or trigger can turn it back on.
+
+```dart
+TracewayOptions(
+  screenCapture: false, // no session replay at all
+)
+```
 
 `screenCaptureMode` is the app's choice, and the dashboard can change it without a release: a rule that sets `replay.captureMode` to `video` or `wireframe` (Data Collection → rule → Signals → Replay type) overrides it for the clients the rule targets. The change applies as soon as the settings arrive, unless the session has already uploaded replay in the other mode; then it applies from the next session, so one session's replay is all video or all wireframe. Without the video add-on, or where there is no video encoder (Linux, Windows), the SDK records a wireframe whichever mode is asked for.
 
@@ -688,7 +694,7 @@ Shared with the Android and iOS SDKs, in their order, then Flutter's own:
 | `serviceName` | `flutter-app` | Sent as `service.name` |
 | `environment` | — | Sent as `deployment.environment.name` |
 | `attributes` | `{}` | Attributes attached to every record, and reported to the server for remote-config targeting |
-| `screenCapture` | `false` | Record the screen: up to the last 30 seconds go up with an exception, and captures can stream it (see [Session replay](#session-replay)) |
+| `screenCapture` | `true` | Record the screen: up to the last 30 seconds go up with an exception, and captures can stream it (see [Session replay](#session-replay)). A ceiling: `false` turns replay off and no rule can turn it on |
 | `replayImages` | `always` | The most a wireframe may show of images (`TracewayImagePolicy.off`, `.wifi`, `.always`), the ceiling of `replay.images` (see [Images](#images)) |
 | `fps` | `5` | Screen captures a second at most (1–5; more is taken as 5, 0 or less as the default). A wireframe is captured only when the screen changed, less often while its captures fall behind |
 | `maxBufferFrames` | `150` | Frames in the recording ring buffer (~30s of video at 5 fps); the upper bound of every clip |
@@ -856,6 +862,10 @@ The API has the names of the browser, Android and iOS SDKs. Where Flutter differ
 
 ## Migrating
 
+### From 2.1
+
+- **Session replay is on by default**: `screenCapture` now defaults to `true`, as replay does in the browser and React Native SDKs. An app that left it unset now records the screen on the device (with a token; standalone mode records nothing), and each captured exception uploads its replay clip (up to the last 30 seconds, at most one every 5 seconds and 20 a session); replay is streamed only when a capture, trigger or Data Collection rule asks for it. Pass `screenCapture: false` to keep replay off; no rule can turn it back on.
+
 ### From 2.0 to 2.1
 
 - **Start with a token**: `Traceway.run(token: 'YOUR_TOKEN', child: …)`, with `baseUrl: 'https://your-server'` only for a self-hosted server (Traceway Cloud, `https://cloud.tracewayapp.com`, is the default). Keep the token out of the source with `--dart-define=TRACEWAY_TOKEN=…`. The `connectionString` parameter still works and is deprecated: it is read as the token and the server URL (the API path the old strings ended in dropped, `https://` added when there is no scheme) and prints one warning naming the new form. Given together with `token:` or `baseUrl:` it replaces both, as in the browser and Android SDKs. One it cannot read prints one warning and leaves the SDK off; it never throws.
@@ -889,7 +899,7 @@ The SDK's own tests run with `flutter test -j 1` (unit and widget tests in `test
 
 - **App size**: a release arm64 APK grows by 1.77 MB (1.0.9: 0.98 MB). The SDK is 313 KB of Dart code, `protobuf` 120 KB and the OpenTelemetry SDK for Dart 160 KB.
 - **Network**: about 40 KB an hour while idle (an OpAMP poll of 1.1 KB and a metrics upload of 0.5–0.7 KB every five minutes, headers included); breadcrumbs cost nothing until an error. An exception sends about 4.5 KB plus its clip; a video clip, 10 s long in 2.0, was 10–280 KB on a UI and about 1.3 MB on a screen playing video. In 2.1 a clip covers the last 30 s and a streamed segment 10 s: at the encoder's 2 Mbit/s target that is at most about 7.5 MB and 2.5 MB, and 2.1 video sizes have not been measured on devices.
-- **Performance**, profile build of the benchmark with app vitals running, median over the ten workloads: without screen capture, build and raster times and wall clock are within noise of the app without the SDK. With screen capture, raster time p90 is ×1.23 and RSS +23 MB; bursts of exceptions take ×1.3 as long while their clips encode. Capturing an exception takes 0.2–1.1 ms.
+- **Performance**, profile build of the benchmark with app vitals running, median over the ten workloads: without screen capture (`screenCapture: false`), build and raster times and wall clock are within noise of the app without the SDK. With screen capture, the default, raster time p90 is ×1.23 and RSS +23 MB; bursts of exceptions take ×1.3 as long while their clips encode. Capturing an exception takes 0.2–1.1 ms.
 
 1.x, measured on Firebase Test Lab — Pixel 5 (API 30), Pixel 6 (API 33), Pixel 8 (API 34), iPhone 8 / 14 Pro / 16 Pro across the ten workloads for each of the four configs. The video capture path (frames, encoding) is unchanged in 2.0.
 

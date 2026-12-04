@@ -109,7 +109,8 @@ void main() {
 
     test('the exception record carries what the server needs', () async {
       final h = await startHarness(
-          options: const TracewayOptions(remoteConfig: false, version: '1.2.3'));
+          options: const TracewayOptions(
+              remoteConfig: false, screenCapture: false, version: '1.2.3'));
       h.client.setAttribute('user.id', 'u-42');
       h.client.captureException(
           const FormatException('bad input'), StackTrace.current, {'k': 'v'});
@@ -454,7 +455,12 @@ void main() {
                 'replay': {'images': 'always'}
               })),
           'off');
-      expect(await imagesOn(const TracewayOptions(remoteConfig: false)), 'off');
+      expect(await imagesOn(const TracewayOptions(remoteConfig: false)), 'wifi',
+          reason: 'replay is on by default');
+      expect(
+          await imagesOn(
+              const TracewayOptions(remoteConfig: false, screenCapture: false)),
+          'off');
     });
 
     test('a clip is uploaded only for an exception, linked by its id',
@@ -565,8 +571,16 @@ void main() {
       expect(h.named(null).single.body, 'between');
     });
 
-    test('without screenCapture nothing is recorded or uploaded', () async {
+    test('screenCapture is on by default', () async {
+      expect(const TracewayOptions().screenCapture, isTrue);
       final h = await startHarness();
+      expect(h.client.recordsScreen, isTrue);
+    });
+
+    test('with screenCapture: false nothing is recorded or uploaded', () async {
+      final h = await startHarness(
+          options: const TracewayOptions(remoteConfig: false, screenCapture: false));
+      expect(h.client.recordsScreen, isFalse);
       final source = FakeReplaySource();
       h.client.replaySource = source;
       expect(source.running, isFalse);
