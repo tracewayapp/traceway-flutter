@@ -2139,7 +2139,8 @@ void main() {
       expect(encoder.captureMode.value, video);
       await encoder.shutdown();
 
-      final off = await client(const TracewayOptions(remoteConfig: false));
+      final off = await client(
+          const TracewayOptions(remoteConfig: false, screenCapture: false));
       expect(off.recordsScreen, isFalse);
       expect(off.captureMode.value, isNull);
       await off.shutdown();
