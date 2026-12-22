@@ -476,6 +476,24 @@ void main() {
       expect(r.bodies, hasLength(3), reason: 'never a third attempt');
     });
 
+    test('HTTP 408 is treated as a transient failure and retried later',
+        () async {
+      var now = 1000000;
+      final r = recorder(statuses: [408, 200, 200], now: () => now);
+      r.recorder.sessionStarted('session-a');
+      await r.recorder.flush();
+      expect(r.bodies, hasLength(1),
+          reason: '408 must not trigger an immediate resend');
+      expect(r.store.get('metricsPending'), hasLength(1),
+          reason: '408 payload stays queued for retry');
+      now += 60000;
+      r.recorder.crash();
+      await r.recorder.flush();
+      expect(r.bodies, hasLength(3),
+          reason: 'subsequent success resends the 408 payload');
+      expect(r.decoded.resource(2)['traceway.retry'], isTrue);
+    });
+
     test('a payload sent as the app leaves is stored until it is answered',
         () async {
       final r = recorder(statuses: [0, 200, 200]);

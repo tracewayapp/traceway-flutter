@@ -572,5 +572,58 @@ void main() {
       expect(budget.hasImageRoom('s2'), isTrue);
       expect(budget.snapshot('s2')['traceway.replay.image_bytes'], 0);
     });
+
+    test(
+        'onSessionEnd queries the ended session image budget even after '
+        'current session becomes null or changes', () async {
+      var now = at(0);
+      String? currentSession = 's1';
+      final budget = CollectionBudget(maxImageBytes: 250)..use('s1');
+      // Exhaust s1's image budget before the final segment.
+      budget.chargeImages('s1', {999: 250});
+      final sessionBudget = _SessionBudget(budget, 's1');
+      final r = WireframeRecorder(
+          rootKey: GlobalKey(), maxFrames: 10, now: () => now)
+        ..imageBudget = sessionBudget;
+      final posted = <Map<String, dynamic>>[];
+      final transport = RecordingsTransport(
+        url: 'https://traceway.test/api/recordings',
+        token: 'tok',
+        httpClient: MockClient((request) async {
+          final body = jsonDecode(utf8.decode(gzip.decode(request.bodyBytes)))
+              as Map<String, dynamic>;
+          posted.addAll((body['segments'] as List).cast<Map<String, dynamic>>());
+          return http.Response('{}', 200);
+        }),
+      );
+      var segIndex = 0;
+      final controller = ReplayController(
+        transport: transport,
+        sessionId: () => currentSession,
+        nextSegmentIndex: () => segIndex++,
+        budget: budget,
+        now: () => now,
+      )
+        ..attach(r)
+        ..apply(Mode.stream, maxAgeMs: 600000);
+
+      r.addFrameForTest(frame(screen([rule(20, url(100))]), 1,
+          pictures: {20: (id: 1, bytes: 120)}));
+      now = at(3);
+
+      // SessionManager clears currentSession BEFORE calling onSessionEnd.
+      currentSession = null;
+      sessionBudget.session = null;
+      await controller.onSessionEnd('s1', untilMs: at(3).millisecondsSinceEpoch);
+      await controller.drain();
+
+      expect(posted, hasLength(1));
+      expect(posted.single['sessionId'], 's1');
+      // s1's budget was already full (250/250), so picture 1 must be omitted
+      // instead of mistakenly reading the unscoped `null` budget.
+      expect(jsonEncode(posted.single['events']), isNot(contains('data:image/')));
+      expect(budget.imageRoom(null), 250,
+          reason: 'unscoped null budget must stay untouched');
+    });
   });
 }

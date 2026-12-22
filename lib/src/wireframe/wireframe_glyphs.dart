@@ -95,10 +95,18 @@ class WireframeGlyphs {
       final canvas = Canvas(recorder)..scale(pixelRatio);
       painter.paint(canvas, Offset.zero);
       final picture = recorder.endRecording();
-      final image = await picture.toImage(width, height);
-      picture.dispose();
-      final rgba = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-      image.dispose();
+      final ui.Image image;
+      try {
+        image = await picture.toImage(width, height);
+      } finally {
+        picture.dispose();
+      }
+      final ByteData? rgba;
+      try {
+        rgba = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      } finally {
+        image.dispose();
+      }
       if (rgba == null) return;
       glyph.css = '.ic.${glyph.cls}::before{inset:0;border-radius:0;'
           'opacity:1;mask:url(data:image/png;base64,'

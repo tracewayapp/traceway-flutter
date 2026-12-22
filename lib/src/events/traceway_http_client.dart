@@ -36,6 +36,9 @@ class TracewayHttpClient extends http.BaseClient {
         if (traceparent != null) request.headers['traceparent'] = traceparent;
       }
     } catch (_) {
+      if (traceparent != null) {
+        TracewayClient.instance?.forgetRequestSpan(traceparent);
+      }
       traceparent = null;
     }
     final http.StreamedResponse response;

@@ -344,6 +344,9 @@ class _TracewayHttpClient implements HttpClient {
           if (traceparent != null) req.headers.set('traceparent', traceparent);
         }
       } catch (_) {
+        if (traceparent != null) {
+          TracewayClient.instance?.forgetRequestSpan(traceparent);
+        }
         traceparent = null;
       }
       return _TracewayHttpClientRequest(req, method, url, start, traceparent);
@@ -373,6 +376,8 @@ class _TracewayHttpClient implements HttpClient {
     if (queryStart < fragmentStart) {
       query = path.substring(queryStart + 1, fragmentStart);
       path = path.substring(0, queryStart);
+    } else if (fragmentStart < path.length) {
+      path = path.substring(0, fragmentStart);
     }
     return openUrl(
         method,

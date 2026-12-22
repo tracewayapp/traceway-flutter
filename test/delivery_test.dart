@@ -14,7 +14,9 @@ import 'package:traceway/src/core/endpoints.dart';
 import 'package:traceway/src/core/merge.dart';
 import 'package:traceway/src/core/settings.dart';
 import 'package:traceway/src/otel/events.dart';
-import 'package:traceway/src/otel/router.dart' show canExportLog;
+import 'package:traceway/src/otel/router.dart' show LogItem, canExportLog;
+import 'package:traceway/src/core/ring_buffer.dart';
+import 'package:traceway/src/persistence/buffer_persistence.dart';
 import 'package:traceway/src/persistence/outbox.dart';
 import 'package:traceway/src/traceway_client.dart';
 import 'package:traceway/src/traceway_options.dart';
@@ -422,6 +424,74 @@ void main() {
         [eventException],
       ]);
       expect(_stored(outbox), isEmpty);
+    });
+
+    test('zero-pads sequence numbers so FIFO order holds within one tick',
+        () async {
+      final q = _queue((_) => 200);
+      final expected = [for (var i = 0; i < 15; i++) 'batch-$i'];
+      for (final batch in expected) {
+        q.add(batch);
+      }
+      final names = [
+        for (final file in _stored(q.outbox)) file.uri.pathSegments.last,
+      ];
+      expect(
+        names.every((n) => RegExp(r'-\d{9}\.logs\.pb$').hasMatch(n)),
+        isTrue,
+        reason: 'sequence numbers should be zero-padded: $names',
+      );
+      await q.outbox.drain();
+      expect(q.sent, expected);
+    });
+  });
+
+  group('buffer persistence', () {
+    test('updates serialized resource when record resource changes', () async {
+      await OTel.initialize(
+        serviceName: 'test',
+        enableMetrics: false,
+        detectPlatformResources: false,
+      );
+      addTearDown(OTel.reset);
+      final dir = Directory.systemTemp.createTempSync('traceway_buf_res');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final persistence = BufferPersistence(dir);
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final res1 = OTel.resource(
+          OTel.attributesFromMap({'service.instance.id': 'uid-old'}));
+      final res2 = OTel.resource(
+          OTel.attributesFromMap({'service.instance.id': 'uid-new'}));
+      final rec1 = SDKLogRecord(
+        instrumentationScope: OTel.instrumentationScope(name: 'test'),
+        resource: res1,
+        body: 'before',
+      );
+      final rec2 = SDKLogRecord(
+        instrumentationScope: OTel.instrumentationScope(name: 'test'),
+        resource: res2,
+        body: 'after',
+      );
+
+      await persistence.save('s1', [
+        BufferEntry(timeMs: now, signal: 'console', bytes: 10, item: LogItem(rec1)),
+      ]);
+      persistence.invalidateResources();
+      await persistence.save('s1', [
+        BufferEntry(
+            timeMs: now + 1, signal: 'console', bytes: 10, item: LogItem(rec2)),
+      ]);
+
+      final reloaded = BufferPersistence(dir);
+      await reloaded.load('s1', maxAgeMs: 600000, maxBytes: 1024 * 1024);
+      final bodies = reloaded.take(0, null, now + 10, (_) => true);
+      final req = proto.ExportLogsServiceRequest.fromBuffer(
+          bodies['logs']!.single);
+      final instanceId = req.resourceLogs.single.resource.attributes
+          .singleWhere((a) => a.key == 'service.instance.id')
+          .value
+          .stringValue;
+      expect(instanceId, 'uid-new');
     });
   });
 

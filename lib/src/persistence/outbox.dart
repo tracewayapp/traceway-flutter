@@ -224,8 +224,9 @@ class Outbox {
       return false;
     }
     try {
+      final seq = (_sequence++).toString().padLeft(9, '0');
       final name =
-          '$destinationKey-${DateTime.now().microsecondsSinceEpoch}-${_sequence++}.$kind.pb';
+          '$destinationKey-${DateTime.now().microsecondsSinceEpoch}-$seq.$kind.pb';
       final file = File('${dir.path}/$name');
       final tmp = File('${file.path}.tmp');
       // Written while the app waits (an exception being reported, inside

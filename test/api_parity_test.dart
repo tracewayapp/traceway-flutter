@@ -5,7 +5,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dartastic_opentelemetry/dartastic_opentelemetry.dart'
-    show OTel, SimpleSpanProcessor, SpanStatusCode;
+    show LogRecord, OTel, SimpleSpanProcessor, SpanStatusCode;
 import 'package:dartastic_opentelemetry/testing.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -309,6 +309,69 @@ void main() {
       idle.captureException(StateError('nowhere to go'));
       idle.end();
       expect(idle.isEnded, isTrue);
+    });
+
+    test(
+        'logs, exceptions, messages and printed lines emitted after ready '
+        'inside an async interaction started before ready keep its trace',
+        () async {
+      final gate = Completer<void>();
+      final logs = InMemoryLogExporter();
+      final spans = InMemorySpanExporter();
+      final starting = TracewayClient.initializeForTest(
+        connectionString,
+        const TracewayOptions(
+            remoteConfig: false, captureMetrics: false, recordAllSessions: true),
+        overrides: TracewayTestOverrides(
+          logExporter: logs,
+          spanExporter: spans,
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
+          startGate: gate.future,
+        ),
+      );
+      TracewayClient? client;
+      while ((client = TracewayClient.instance) == null) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      final activeClient = client!;
+      final checkout = Traceway.startInteraction('checkout');
+      expect(checkout.traceId, isNull);
+      final done = checkout.run(() async {
+        // Printed line recorded before ready inside the interaction.
+        activeClient.recordLog('printed before ready');
+        gate.complete();
+        await activeClient.ready;
+        // Now SDK is ready, still inside the async run() started before ready.
+        activeClient.recordLog('printed after ready');
+        Traceway.log('api log after ready');
+        Traceway.captureMessage('message after ready');
+        Traceway.captureException(StateError('boom after ready'));
+      });
+      await starting;
+      await done;
+      checkout.end();
+      await activeClient.flush();
+
+      expect(checkout.traceId, isNotNull);
+      expect(checkout.spanId, isNotNull);
+      for (final predicate in <(String, bool Function(LogRecord))>[
+        ('printed before ready', (r) => r.body == 'printed before ready'),
+        ('printed after ready', (r) => r.body == 'printed after ready'),
+        ('api log after ready', (r) => r.body == 'api log after ready'),
+        ('message after ready', (r) => r.body == 'message after ready'),
+        (
+          'boom after ready',
+          (r) =>
+              r.eventName == eventException &&
+              '${attr(r, 'exception.message')}'.contains('boom after ready')
+        ),
+      ]) {
+        final record = logs.records.singleWhere(predicate.$2);
+        expect((record as dynamic).traceId?.hexString, checkout.traceId,
+            reason: predicate.$1);
+        expect((record as dynamic).spanId?.hexString, checkout.spanId,
+            reason: predicate.$1);
+      }
     });
   });
 

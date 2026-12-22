@@ -239,16 +239,23 @@ class ReplayController {
   /// are lost. [throughNow]: the window takes in what is stamped this very
   /// millisecond (the away frame of the app leaving), which a window ending
   /// now leaves to the next one.
-  void _cutSegment(
-      {String? session, bool timed = false, bool throughNow = false}) {
+  void _cutSegment({
+    String? session,
+    bool timed = false,
+    bool throughNow = false,
+    int? untilMs,
+  }) {
     final source = _source;
     final id = session ?? sessionId();
     if (source == null || id == null || _mode != Mode.stream) return;
     if (timed && _encodings.isNotEmpty) return;
     final Object recorder = source;
-    final until = throughNow
-        ? _now().add(const Duration(milliseconds: 1))
-        : _now();
+    final now = _now();
+    var until = throughNow ? now.add(const Duration(milliseconds: 1)) : now;
+    if (untilMs != null) {
+      final cap = DateTime.fromMillisecondsSinceEpoch(untilMs, isUtc: now.isUtc);
+      if (cap.isBefore(until)) until = cap;
+    }
     final since = _sessionCursor ??
         until.subtract(Duration(milliseconds: segmentMs));
     _sessionCursor = until;
@@ -291,11 +298,15 @@ class ReplayController {
     final future = () async {
       try {
         SessionRecordingPayload? clip;
+        final Object recorder = source;
         try {
           // Taken now, before anything is awaited: the frames are chosen
           // when the clip is asked for.
-          clip = await source.captureRecording(clipId,
-              since: since, until: until);
+          clip = recorder is SessionScopedReplaySource
+              ? await recorder.captureRecording(clipId,
+                  since: since, until: until, sessionId: budgetSession)
+              : await source.captureRecording(clipId,
+                  since: since, until: until);
         } catch (_) {
           // Failed like a clip that came back empty.
         }
@@ -379,10 +390,18 @@ class ReplayController {
       budget.hasUploaded(sessionId);
 
   /// The session ended: a streaming one uploads its last segment under the
-  /// session it belongs to.
-  void onSessionEnd(String endedSessionId) {
-    _cutSegment(session: endedSessionId);
+  /// session it belongs to. [untilMs], when given (an idle or max-duration
+  /// expiry), caps the segment end at the session's end time instead of now.
+  /// Returns a future that completes once this session's in-flight encodes
+  /// have finished, or null when none are running.
+  Future<void>? onSessionEnd(String endedSessionId, {int? untilMs}) {
+    _cutSegment(session: endedSessionId, untilMs: untilMs);
     _sessionCursor = null;
+    final pending = [
+      for (final entry in _encodings.entries)
+        if (entry.value == endedSessionId) entry.key,
+    ];
+    return pending.isEmpty ? null : Future.wait(pending).then((_) {});
   }
 
   /// The SDK is shutting down: a streaming session uploads what it

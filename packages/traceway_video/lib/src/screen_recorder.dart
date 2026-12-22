@@ -417,13 +417,19 @@ class ScreenRecorder
     // fps, so a window of whole frames ends on a whole frame.
     double slot(DateTime t) =>
         t.difference(origin).inMicroseconds * fps / Duration.microsecondsPerSecond;
+    // Clamp slots monotonically so a backward wall-clock jump never produces
+    // negative hold counts, negative encodedFrames, or endedAt < startedAt.
+    final rawSlots = <double>[0.0];
+    for (var i = 1; i < frames.length; i++) {
+      rawSlots.add(max(rawSlots[i - 1], slot(frames[i].timestamp)));
+    }
     final total = end == null
-        ? slot(frames.last.timestamp).round() + 1
+        ? max(1, rawSlots.last.round() + 1)
         : max(1, slot(end).floor());
-    final starts = [
-      for (var i = 0; i < frames.length; i++)
-        i == 0 ? 0 : min(slot(frames[i].timestamp).round(), total - 1),
-    ];
+    final starts = <int>[0];
+    for (var i = 1; i < frames.length; i++) {
+      starts.add(rawSlots[i].round().clamp(starts[i - 1], total - 1));
+    }
     final holds = [
       for (var i = 0; i < frames.length; i++)
         (i + 1 < frames.length ? starts[i + 1] : total) - starts[i],

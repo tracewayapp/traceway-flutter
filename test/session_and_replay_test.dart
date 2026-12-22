@@ -1201,6 +1201,34 @@ void main() {
       await c.drain();
       expect(posts, isEmpty);
     });
+
+    test('onSessionEnd caps the final segment at untilMs on idle expiry',
+        () async {
+      final source = FakeReplaySource();
+      final started = now;
+      final c = controller()
+        ..attach(source)
+        ..apply(Mode.stream, maxAgeMs: 600000);
+      final endedAt = started.add(const Duration(seconds: 5));
+      // 15 minutes later when the idle expiry check runs.
+      now = started.add(const Duration(minutes: 15, seconds: 5));
+      await c.onSessionEnd('s1', untilMs: endedAt.millisecondsSinceEpoch);
+      await c.drain();
+      expect(source.captures, hasLength(1));
+      expect(source.captures.single.since, started);
+      expect(source.captures.single.until, endedAt);
+
+      // If the cursor already reached or passed untilMs, no overlapping
+      // segment is cut.
+      source.captures.clear();
+      c.onSessionStart();
+      c.apply(Mode.stream, maxAgeMs: 600000);
+      final beforeStart = now.subtract(const Duration(seconds: 1));
+      final pending =
+          c.onSessionEnd('s1', untilMs: beforeStart.millisecondsSinceEpoch);
+      expect(pending, isNull);
+      expect(source.captures, isEmpty);
+    });
   });
 }
 

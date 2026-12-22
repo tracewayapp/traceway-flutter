@@ -208,6 +208,43 @@ void main() {
       expect(clip.startedAt, t0);
       expect(clip.endedAt, at(60000));
     });
+
+    test('backward wall-clock jumps never produce negative holds or durations',
+        () async {
+      final recorder = ScreenRecorder(
+          repaintBoundaryKey: GlobalKey(), maxFrames: 10, pixelRatio: 1, fps: 10);
+      // Frames with a backward jump in the middle and at the end.
+      recorder
+        ..addFrame(frame(500))
+        ..addFrame(frame(600))
+        ..addFrame(frame(200))
+        ..addFrame(frame(-400));
+
+      // Without `until`: last frame is earlier than first frame.
+      var clip = (await recorder.captureRecording('back-no-end'))!;
+      final dur1 = clip.events.single['durationSeconds'] as double;
+      expect(dur1, greaterThan(0));
+      expect(clip.endedAt!.isAfter(clip.startedAt!), isTrue);
+      expect(encoder.frames.length, (dur1 * 10).round());
+
+      // With `until` after origin, while middle frames jump backwards.
+      encoder.frames.clear();
+      clip = (await recorder.captureRecording('back-with-end',
+          since: at(-1000), until: at(1000)))!;
+      final dur2 = clip.events.single['durationSeconds'] as double;
+      expect(dur2, greaterThan(0));
+      expect(clip.endedAt!.isAfter(clip.startedAt!), isTrue);
+      expect(encoder.frames.length, (dur2 * 10).round());
+
+      // With `until` before origin (clock jumped back before captureRecording).
+      encoder.frames.clear();
+      clip = (await recorder.captureRecording('back-until-before-origin',
+          until: at(300)))!;
+      final dur3 = clip.events.single['durationSeconds'] as double;
+      expect(dur3, greaterThan(0));
+      expect(clip.endedAt!.isAfter(clip.startedAt!), isTrue);
+      expect(encoder.frames.length, (dur3 * 10).round());
+    });
   });
 
   group('ScreenRecorder lifecycle', () {

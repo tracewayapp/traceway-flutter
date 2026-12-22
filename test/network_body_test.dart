@@ -12,6 +12,7 @@ import 'package:traceway/src/events/network_capture.dart';
 import 'package:traceway/src/events/traceway_http_client.dart';
 import 'package:traceway/src/otel/router.dart' show SpanItem;
 import 'package:traceway/src/traceway_client.dart';
+import 'package:traceway/src/traceway_options.dart';
 
 import 'support.dart';
 
@@ -642,5 +643,57 @@ void main() {
       expect(_duration(span), lessThan(const Duration(milliseconds: 500)));
       expect(_attr(span, 'http.response.body.size'), 5);
     });
+
+    test('dart:io open() strips #fragment when there is no ?query', () async {
+      final h = await startHarness();
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        req.response.write('ok');
+        await req.response.close();
+      });
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final client = HttpClient();
+        final req =
+            await client.open('GET', '127.0.0.1', server.port, '/items#section');
+        final res = await req.close();
+        await res.drain<void>();
+        client.close();
+      }, TracewayHttpOverrides(null));
+
+      final span = (await _spans(h)).single;
+      expect(_attr(span, 'url.full'),
+          'http://127.0.0.1:${server.port}/items');
+    });
+
+    test(
+        'forgets the request span if setting the traceparent header throws',
+        () async {
+      final h = await startHarness(
+        options: const TracewayOptions(
+          remoteConfig: false,
+          recordAllSessions: true,
+          propagateTraceHeaderUrls: ['https://api.example.com'],
+        ),
+      );
+      final client = TracewayHttpClient(MockClient.streaming(
+          (_, __) async =>
+              http.StreamedResponse(const Stream.empty(), 200)));
+      final req = _UnmodifiableHeadersRequest(
+          'GET', Uri.parse('https://api.example.com/readonly'));
+      final res = await client.send(req);
+      await res.stream.drain<void>();
+      await h.client.flush();
+      final span = (await _spans(h)).single;
+      expect(_attr(span, 'url.full'), 'https://api.example.com/readonly');
+      expect(_attr(span, 'http.response.status_code'), 200);
+    });
   });
+}
+
+class _UnmodifiableHeadersRequest extends http.BaseRequest {
+  _UnmodifiableHeadersRequest(super.method, super.url);
+
+  @override
+  Map<String, String> get headers => const {};
 }

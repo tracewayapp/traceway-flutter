@@ -195,6 +195,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     );
     _triggers = TriggerEngine(random: _overrides?.random);
     _triggers.setTriggers(settings.triggers);
+    _ownsHttp = _overrides?.httpClient == null;
     _http = _overrides?.httpClient ?? http.Client();
     _gates = RefusalGates(now: _overrides?.now);
     final recordingsUrl = _endpoints?.recordings ?? '';
@@ -284,6 +285,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   late final ControlState _control;
   late final RingBuffer<TelemetryItem> _buffer;
   late final TriggerEngine _triggers;
+  late final bool _ownsHttp;
   late final http.Client _http;
 
   /// The pauses of the endpoints that refused an upload, by URL: every
@@ -777,10 +779,16 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
         onRemoteConfig: _applyRemoteConfig,
         appliedConfigHash: appliedHash,
         onInstanceUidChange: _changeInstanceUid,
-        onStopped: (code) => _log('remote config stopped (HTTP $code)'),
+        onConnected: () => guarded('captures confirm', _confirmCaptures),
+        onStopped: (code) {
+          _log('remote config stopped (HTTP $code)');
+          if (code == 404 || code == 405 || code == 501) {
+            guarded('captures confirm', _confirmCaptures);
+          }
+        },
         httpClient: _http,
         minPollIntervalMs: _overrides?.opampMinPollIntervalMs ?? 30000,
-      )..start();
+      );
     }
     _started = true;
     // Each step on its own: one that fails must not leave the ones after it
@@ -795,8 +803,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     if (opamp == null) {
       guarded('captures confirm', _confirmCaptures);
     } else {
-      unawaited(guardedAsync('first poll', opamp.poll).whenComplete(
-          () => guarded('captures confirm', _confirmCaptures)));
+      opamp.start();
     }
     guarded('outbox schedule', () {
       _outbox?.schedule(const Duration(seconds: 2));
@@ -823,6 +830,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     final id = bytesToUuid(uid);
     _store.set('instanceUid', id);
     _resourceAttributes['service.instance.id'] = id;
+    _persisted?.invalidateResources();
     try {
       final resource =
           OTel.resource(OTel.attributesFromMap(_resourceAttributes));
@@ -1106,7 +1114,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     if (raw != null) {
       attrs['exception.stacktrace'] = obfuscated
           ? raw
-          : formatException(error, stackTrace!, message: message);
+          : formatException(error, stackTrace!,
+              message: message, rawStackTrace: raw);
       final buildId = extractBuildId(raw);
       if (buildId != null) attrs['flutter.build_id'] = buildId;
     }
@@ -1195,7 +1204,12 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     final body = OtlpLogRecordTransformer.transformLogRecords([record]).writeToBuffer();
     final status = await postOtlp(_http, destination, body,
         gate: _gates.of(destination.url));
-    return status >= 200 && status < 300;
+    // Delivered or permanently rejected (400/413/422 etc.): drop the file.
+    // Transient failures and refusals (401/403/404, which pause the gate)
+    // stay on disk for later retry.
+    return status != statusPaused &&
+        !isRefusal(status) &&
+        !isTransientFailure(status);
   }
 
   /// Whether [captured] is reported: not matched by
@@ -1537,10 +1551,21 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       return;
     }
     if (_shutdown) return;
-    _printed
-        .add((line, DateTime.now(), Context.current, _loggedThisTurn.length));
+    final current = Context.current;
+    final hasSpan = _hasActiveSpan(current);
+    final interaction = hasSpan ? null : currentInteraction;
+    _printed.add((
+      line,
+      DateTime.now(),
+      hasSpan ? current : (interaction?.context ?? current),
+      interaction,
+      _loggedThisTurn.length,
+    ));
     _endTurnLater();
   }
+
+  static bool _hasActiveSpan(Context context) =>
+      context.span != null || context.spanContext?.isValid == true;
 
   /// Lines printed and not recorded yet, and the messages of the
   /// `package:logging` records published in this turn of the event loop.
@@ -1549,7 +1574,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   ///
   /// With a line goes how many records were published before it: the
   /// record it may echo is one of those around that place.
-  final List<(String, DateTime, Context, int)> _printed = [];
+  final List<(String, DateTime, Context, TracewayInteraction?, int)> _printed =
+      [];
   final List<String> _loggedThisTurn = [];
 
   /// A printed line is compared with the [_echoWindow] records before and
@@ -1586,11 +1612,12 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     if (_printed.isEmpty) return;
     final lines = List.of(_printed);
     _printed.clear();
-    for (final (line, time, context, at) in lines) {
+    for (final (line, time, context, interaction, at) in lines) {
       if (_echoesLogged(line, at)) continue;
       _emitLog(line, TracewayLogLevel.info,
           time: time,
           context: context,
+          interaction: interaction,
           attributes: const {'log.source': 'print'});
     }
   }
@@ -1694,6 +1721,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     TracewayLogLevel level, {
     DateTime? time,
     Context? context,
+    TracewayInteraction? interaction,
     Object? error,
     StackTrace? stackTrace,
     Map<String, Object> attributes = const {},
@@ -1706,6 +1734,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       body: message,
       time: time,
       context: context,
+      interaction: interaction,
       attributes: {
         ...attributes,
         if (error != null) ...{
@@ -2251,6 +2280,10 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     await guardedAsync('logs export', () => _logExporter?.forceFlush());
     await guardedAsync('spans export', () => _spanExporter?.forceFlush());
     await guardedAsync('replay drain', _replay.drain);
+    if (_pendingSessionEnds.isNotEmpty) {
+      await guardedAsync(
+          'session ends', () => Future.wait(List.of(_pendingSessionEnds)));
+    }
     guarded('session save', _saveSession);
     await guardedAsync('logs flush', () => _logSink?.forceFlush());
     await guardedAsync('logs export', () => _logExporter?.forceFlush());
@@ -2277,20 +2310,21 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       _loggingSubscription = null;
       await guardedAsync('logging cancel', () => logging?.cancel());
       await ready;
-      guarded('session end', () {
-        // Shutdown can fall between expiry and the next session check.
-        _sessions?.check();
-        final session = _sessions?.current;
-        if (session != null) {
-          // A streaming session uploads its last segment, as when it ends
-          // on its own; the flush below waits for it.
-          guarded('replay session', () => _replay.finish(session.id));
-          _emitSessionEnd(session, DateTime.now().millisecondsSinceEpoch);
-        }
-        // The session may go on after a restart: its memory is observed
-        // when it ends.
-        _rememberMemoryPeak();
-      });
+      // Shutdown can fall between expiry and the next session check.
+      guarded('session check', () => _sessions?.check());
+      final session = _sessions?.current;
+      if (session != null) {
+        // A streaming session uploads its last segment, as when it ends
+        // on its own; wait for it before emitting session.end so the
+        // closing event carries the final segment's collection counters.
+        guarded('replay session', () => _replay.finish(session.id));
+        final endNow = DateTime.now().millisecondsSinceEpoch;
+        await guardedAsync('replay drain', _replay.drain);
+        guarded('session end', () => _emitSessionEnd(session, endNow));
+      }
+      // The session may go on after a restart: its memory is observed
+      // when it ends.
+      guarded('memory peak', _rememberMemoryPeak);
       guarded('vitals stop', _vitals.stop);
       await _flush();
       guarded('metrics stop', _metrics.stop);
@@ -2299,6 +2333,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       _shutdown = true;
       guarded('sessions stop', () => _sessions?.stop());
       guarded('opamp stop', () => _opamp?.stop());
+      guarded('metrics stop', _metrics.stop);
       guarded('replay stop', _replay.stop);
       guarded('stop', () {
         _refreshTimer?.cancel();
@@ -2321,6 +2356,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
         _outbox?.dispose();
         _tracewayOutbox?.dispose();
       });
+      if (_ownsHttp) guarded('http close', _http.close);
       if (identical(_instance, this)) _setInstance(null);
     }
   }
@@ -2343,17 +2379,22 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     Map<String, Object> attributes = const {},
     DateTime? time,
     Context? context,
+    TracewayInteraction? interaction,
   }) {
     if (_shutdown) return;
     final timestamp = time ?? DateTime.now();
     // An interaction's trace, when this was recorded inside its `run`.
-    final traced = context ?? Context.current;
+    final current = context ?? Context.current;
+    final hasSpan = _hasActiveSpan(current);
+    final activeInteraction = hasSpan
+        ? null
+        : (interaction ?? (context == null ? currentInteraction : null));
+    final traced = hasSpan ? current : (activeInteraction?.context ?? current);
     // Lines printed before this record are recorded before it.
     if (_printed.isNotEmpty) _recordPrinted();
     if (!_ready) {
       // An interaction started before the SDK was ready has its trace only
       // once it is.
-      final interaction = context == null ? currentInteraction : null;
       _queue(
           () => _emit(
                 eventName: eventName,
@@ -2362,7 +2403,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
                 body: body,
                 attributes: attributes,
                 time: timestamp,
-                context: interaction?.context ?? traced,
+                context: activeInteraction?.context ?? traced,
               ),
           keep: _keptBeforeReady.contains(eventName));
       return;
@@ -2402,14 +2443,16 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   /// end is reported too, and only theirs, whatever remote settings say by
   /// then, so the server never has a start without an end or the reverse.
   final Set<String> _reportedSessions = {};
+  final Set<Future<void>> _pendingSessionEnds = {};
 
-  void _emitSessionEnd(SessionInfo session, int endedAtMs) {
+  void _emitSessionEnd(SessionInfo session, int endedAtMs,
+      {Map<String, Object>? attributes}) {
     if (!_reportedSessions.remove(session.id)) return;
     _emit(
       eventName: eventSessionEnd,
       severity: Severity.INFO,
       time: DateTime.fromMillisecondsSinceEpoch(endedAtMs),
-      attributes: _sessionAttributes(session),
+      attributes: attributes ?? _sessionAttributes(session),
     );
     _sessionClosed(session.id);
   }
@@ -2561,9 +2604,31 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   }
 
   void _onSessionEnd(SessionInfo session, int endedAtMs) {
-    guarded('replay session', () => _replay.onSessionEnd(session.id));
+    final pending = guardedOr<Future<void>?>(
+        'replay session',
+        null,
+        () => _replay.onSessionEnd(session.id, untilMs: endedAtMs));
     guarded('memory peak', () => _recordMemoryPeak(session.id));
-    _emitSessionEnd(session, endedAtMs);
+    if (pending == null) {
+      _emitSessionEnd(session, endedAtMs);
+      return;
+    }
+    final snapshot = _sessionAttributes(session);
+    final done = pending
+        .then((_) {}, onError: (_) {})
+        .timeout(_replay.drainTimeout, onTimeout: () {})
+        .whenComplete(() {
+      if (_shutdown) return;
+      guarded(
+          'session end',
+          () => _emitSessionEnd(session, endedAtMs, attributes: {
+                ...snapshot,
+                ..._replay.budget.snapshot(session.id),
+                'traceway.replay.failed_segments': _recordings.failedSegments,
+              }));
+    });
+    _pendingSessionEnds.add(done);
+    done.whenComplete(() => _pendingSessionEnds.remove(done));
   }
 
   // ----------------------------------------------------------- RouterHooks
@@ -2955,8 +3020,9 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     _replay.apply(
       _control.replayMode,
       maxAgeMs: (settings.bufferMaxAgeSeconds * 1000).round(),
-      sessionSampled: session != null &&
-          unitHash(session) < settings.replaySessionSampleRate,
+      sessionSampled: _control.hasReplayOverride ||
+          (session != null &&
+              unitHash(session) < settings.replaySessionSampleRate),
     );
   }
 

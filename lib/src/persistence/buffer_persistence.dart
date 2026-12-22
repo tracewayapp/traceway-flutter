@@ -47,9 +47,15 @@ class BufferPersistence {
   final String destination;
   final List<RestoredEntry> restored = [];
 
-  /// This run's resource, by kind.
-  final Map<String, Uint8List> _resources = {};
+  /// Serialized OTLP `Resource` protobuf bytes, cached by kind and `Resource`
+  /// identity so a resource update (such as OpAMP `NewInstanceUid`) never
+  /// reuses stale bytes.
+  final Map<String, ({Object resource, Uint8List bytes})> _resources = {};
   Future<void> _saving = Future.value();
+
+  /// Drops cached serialized resources so the next save encodes the updated
+  /// resource (e.g. after OpAMP `NewInstanceUid`).
+  void invalidateResources() => _resources.clear();
 
   File? get _file {
     final dir = directory;
@@ -211,7 +217,7 @@ class BufferPersistence {
         's': entry.signal,
         'k': encoded.$1,
         'b': base64Encode(encoded.$2),
-        'r': resourceIndex(_resources[encoded.$1]),
+        'r': resourceIndex(encoded.$3),
       });
     }
     return jsonEncode({
@@ -223,7 +229,7 @@ class BufferPersistence {
     });
   }
 
-  (String, Uint8List)? _encode(TelemetryItem item) {
+  (String, Uint8List, Uint8List)? _encode(TelemetryItem item) {
     try {
       switch (item) {
         case LogItem(:final record):
@@ -231,20 +237,37 @@ class BufferPersistence {
               OtlpLogRecordTransformer.transformLogRecords([record]);
           if (request.resourceLogs.isEmpty) return null;
           final resourceLogs = request.resourceLogs.first;
-          _resources['logs'] ??= resourceLogs.resource.writeToBuffer();
+          final resBytes = _resourceBytes('logs', record.resource,
+              () => resourceLogs.resource.writeToBuffer());
           resourceLogs.clearResource();
-          return ('logs', resourceLogs.writeToBuffer());
+          return ('logs', resourceLogs.writeToBuffer(), resBytes);
         case SpanItem(:final span):
           final request = OtlpSpanTransformer.transformSpans([span]);
           if (request.resourceSpans.isEmpty) return null;
           final resourceSpans = request.resourceSpans.first;
-          _resources['traces'] ??= resourceSpans.resource.writeToBuffer();
+          final resBytes = _resourceBytes('traces', span.resource,
+              () => resourceSpans.resource.writeToBuffer());
           resourceSpans.clearResource();
-          return ('traces', resourceSpans.writeToBuffer());
+          return ('traces', resourceSpans.writeToBuffer(), resBytes);
       }
     } catch (_) {
       return null;
     }
+  }
+
+  Uint8List _resourceBytes(
+      String kind, Object? resource, Uint8List Function() encode) {
+    final cached = _resources[kind];
+    if (resource != null &&
+        cached != null &&
+        identical(cached.resource, resource)) {
+      return cached.bytes;
+    }
+    final bytes = encode();
+    if (resource != null) {
+      _resources[kind] = (resource: resource, bytes: bytes);
+    }
+    return bytes;
   }
 
   /// Removes the restored records in the window whose signal is selected

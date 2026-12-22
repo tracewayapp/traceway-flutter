@@ -490,7 +490,8 @@ class MetricsRecorder {
     _inFlight.add(id);
     final status = await _attempt(body);
     _inFlight.remove(id);
-    final failed = status == 0 || status == 429 || status >= 500;
+    final failed =
+        status == 0 || status == 408 || status == 429 || status >= 500;
     if (final_) {
       if (!failed) _pending.remove(id);
     } else if (failed) {

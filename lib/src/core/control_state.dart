@@ -112,6 +112,10 @@ class ControlState {
         (override.includeOff && _defaults.signals[signal]!.mode != Mode.off);
   }
 
+  /// Whether an active capture or trigger override asks to stream replay.
+  bool get hasReplayOverride =>
+      _effective.enabled && _activeOverrides().any((o) => o.replay);
+
   Mode get replayMode {
     if (!_effective.enabled) return Mode.off;
     final base = _effective.replayMode;

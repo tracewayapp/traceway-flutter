@@ -233,4 +233,38 @@ void main() {
     // Not an error of this run: the buffered breadcrumb stayed on the device.
     expect(logs.records.where((r) => r.body == 'breadcrumb before'), isEmpty);
   });
+
+  test('permanent 4xx (400/413/422) drops legacy report files instead of retrying',
+      () async {
+    addTearDown(TracewayClient.resetForTest);
+    for (final status in [400, 413, 422]) {
+      final owner = claimed('tok-$status', 'https://traceway.test/api/report');
+      write('bad', _report('bad payload', isMessage: true), dir: owner);
+      final file = File('${owner.path}/bad.json');
+      var attempts = 0;
+      final client = await TracewayClient.initializeForTest(
+        null,
+        const TracewayOptions(
+            remoteConfig: false, captureMetrics: false, sessions: false),
+        token: 'tok-$status',
+        baseUrl: 'https://traceway.test',
+        overrides: TracewayTestOverrides(
+          legacyDirectory: pending,
+          httpClient: MockClient((r) async {
+            if (r.url.path.endsWith('/logs')) {
+              attempts++;
+              return http.Response('', status);
+            }
+            return http.Response('', 200);
+          }),
+        ),
+      );
+      await client.flush();
+      await client.flush();
+      expect(attempts, 1, reason: 'HTTP $status should not retry');
+      expect(file.existsSync(), isFalse,
+          reason: 'HTTP $status should delete the legacy file');
+      await client.shutdown();
+    }
+  });
 }

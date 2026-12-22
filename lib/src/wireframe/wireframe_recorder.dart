@@ -35,7 +35,11 @@ export 'wireframe_clip.dart' show WireframePointer, WireframePointerKind;
 /// segment plays on its own.
 class WireframeRecorder
     with WidgetsBindingObserver
-    implements ReplaySource, CaptureStatsSource, ChangeSource {
+    implements
+        ReplaySource,
+        CaptureStatsSource,
+        ChangeSource,
+        SessionScopedReplaySource {
   WireframeRecorder({
     required this.rootKey,
     required int maxFrames,
@@ -524,6 +528,7 @@ class WireframeRecorder
     String clipId, {
     DateTime? since,
     DateTime? until,
+    String? sessionId,
   }) async {
     final now = _now();
     _followClock(now);
@@ -561,7 +566,8 @@ class WireframeRecorder
     int? imageRoom;
     var charged = const <int>{};
     if (budget != null) {
-      final session = guardedOr('image budget', null, () => budget.sessionId);
+      final session =
+          sessionId ?? guardedOr('image budget', null, () => budget.sessionId);
       imageRoom = guardedOr('image budget', 0, () => budget.room(session));
       charged = guardedOr(
           'image budget', const <int>{}, () => budget.charged(session));

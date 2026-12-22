@@ -53,6 +53,12 @@ class _Hostile {
   String toString() => throw StateError('toString');
 }
 
+/// A stack trace whose `toString` throws.
+class _HostileStackTrace implements StackTrace {
+  @override
+  String toString() => throw StateError('stackTrace.toString');
+}
+
 /// A pattern of the app's that throws when it is matched.
 class _HostilePattern implements Pattern {
   @override
@@ -239,6 +245,26 @@ void main() {
         await h.client.flush();
       });
       expect(errors, isEmpty);
+    });
+
+    test('captureException and log survive a StackTrace whose toString throws',
+        () async {
+      final h = await startHarness(
+          options: const TracewayOptions(
+              remoteConfig: false, recordAllSessions: true));
+      final badTrace = _HostileStackTrace();
+      expect(() => h.client.captureException(StateError('kept'), badTrace),
+          returnsNormally);
+      expect(
+          () => h.client
+              .log('logged', error: StateError('err'), stackTrace: badTrace),
+          returnsNormally);
+      await h.client.flush();
+      expect(
+        h.named(eventException).map((r) => attr(r, 'exception.message')),
+        contains('Bad state: kept'),
+      );
+      expect(h.named(null).map((r) => r.body), contains('logged'));
     });
 
     test('an ignoreErrors pattern that throws matches nothing, and captures '

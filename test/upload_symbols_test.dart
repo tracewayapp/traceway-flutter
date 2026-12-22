@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:traceway/src/symbols_upload.dart';
 
@@ -107,6 +109,25 @@ flutter:
           ['name: my_app', 'dependencies:', '  traceway: ^2.1.0']);
       expect(cfg, isEmpty);
       expect(resolveSymbolsUploadUrl(pubspec: cfg), symbolsUploadDefaultUrl);
+    });
+  });
+
+  group('upload_symbols CLI', () {
+    test('--dry-run succeeds without requiring an upload token', () async {
+      final dir = Directory.systemTemp.createTempSync('traceway_syms_dry');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      File('${dir.path}/app.android-arm64.symbols')
+          .writeAsBytesSync([0x00, 0x01, 0x02]);
+      final env = Map<String, String>.from(Platform.environment)
+        ..remove('TRACEWAY_UPLOAD_TOKEN');
+      final result = await Process.run(
+        'dart',
+        ['run', 'bin/upload_symbols.dart', '--dry-run', '--symbols-dir', dir.path],
+        environment: env,
+      );
+      expect(result.exitCode, 0, reason: 'stderr: ${result.stderr}');
+      expect(result.stdout as String,
+          contains('app.android-arm64.symbols'));
     });
   });
 }

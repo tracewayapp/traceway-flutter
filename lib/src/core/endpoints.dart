@@ -59,7 +59,18 @@ class TracewayEndpoints {
   /// telemetry.
   bool isOwn(String url) =>
       base.isNotEmpty &&
-      (url.startsWith('$base/api/otel/') || url.startsWith(recordings));
+      (_matchesEndpoint(url, '$base/api/otel/') ||
+          _matchesEndpoint(url, recordings));
+}
+
+/// Whether [url] is [endpoint] itself, a path under it, or carries a query or
+/// fragment on it — not a sibling path that merely shares its prefix (like
+/// `/api/recordings-list` for `/api/recordings`).
+bool _matchesEndpoint(String url, String endpoint) {
+  if (!url.startsWith(endpoint)) return false;
+  if (url.length == endpoint.length || endpoint.endsWith('/')) return true;
+  final next = url.codeUnitAt(endpoint.length);
+  return next == 0x2f /* / */ || next == 0x3f /* ? */ || next == 0x23 /* # */;
 }
 
 /// Derives every endpoint the SDK talks to from `baseUrl`, the Traceway
@@ -103,9 +114,9 @@ class TelemetryRoutes {
 
   /// True for requests to any destination of the SDK.
   bool isOwn(String url) =>
-      (logs.external && url.startsWith(logs.url)) ||
-      (traces.external && url.startsWith(traces.url)) ||
-      (metrics.external && url.startsWith(metrics.url));
+      (logs.external && _matchesEndpoint(url, logs.url)) ||
+      (traces.external && _matchesEndpoint(url, traces.url)) ||
+      (metrics.external && _matchesEndpoint(url, metrics.url));
 
   /// [endpoints] and [token] are null when the SDK runs standalone; then
   /// [telemetry] must name a destination for every signal.

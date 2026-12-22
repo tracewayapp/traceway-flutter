@@ -136,6 +136,7 @@ void main() {
     OpampHttpClient client(
       Future<http.Response> Function(http.Request, int index) respond, {
       ApplyResult Function(RemoteConfig)? onRemoteConfig,
+      void Function()? onConnected,
       void Function(int)? onStopped,
       Uint8List? appliedConfigHash,
       DateTime Function()? now,
@@ -149,6 +150,7 @@ void main() {
         describe: () => AgentDescription(
             identifying: {'service.name': 'app'}, nonIdentifying: const {}),
         onRemoteConfig: onRemoteConfig ?? (_) => const ApplyResult.applied(),
+        onConnected: onConnected,
         onStopped: onStopped,
         appliedConfigHash: appliedConfigHash,
         now: now,
@@ -342,6 +344,44 @@ void main() {
       await tester.pump(const Duration(seconds: 10));
       expect(requests, hasLength(2));
       c.stop();
+    });
+
+    test('onConnected fires only on HTTP 2xx after applying remote config',
+        () async {
+      for (final status in [401, 403, 404, 503]) {
+        var connected = 0;
+        final c = client((_, __) async => http.Response('', status),
+            onConnected: () => connected++);
+        c.start();
+        await c.poll();
+        c.stop();
+        expect(connected, 0, reason: 'HTTP $status');
+      }
+
+      var networkConnected = 0;
+      final offline = client((_, __) => Future.error(Exception('offline')),
+          onConnected: () => networkConnected++);
+      offline.start();
+      await offline.poll();
+      offline.stop();
+      expect(networkConnected, 0);
+
+      final order = <String>[];
+      final ok = client(
+        (_, index) async => index == 0
+            ? config([1, 2])
+            : http.Response.bytes(
+                encodeServerToAgent(heartbeatIntervalSeconds: 300), 200),
+        onRemoteConfig: (_) {
+          order.add('config');
+          return const ApplyResult.applied();
+        },
+        onConnected: () => order.add('connected'),
+      );
+      ok.start();
+      await ok.poll();
+      ok.stop();
+      expect(order, ['config', 'connected']);
     });
   });
 }

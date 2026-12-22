@@ -59,8 +59,9 @@ Future<void> main(List<String> argv) async {
       ]) ??
       'build/symbols';
   final appPath = firstNonEmpty([args['app'] as String?, cfg['app']]);
+  final dryRun = args['dry-run'] == true;
 
-  if (token == null) {
+  if (!dryRun && token == null) {
     stderr.writeln(
         'No upload token. Set TRACEWAY_UPLOAD_TOKEN, pass --token, or add '
         'traceway.upload_token to pubspec.yaml.');
@@ -92,7 +93,7 @@ Future<void> main(List<String> argv) async {
     exit(2);
   }
 
-  if (args['dry-run'] == true) {
+  if (dryRun) {
     stdout.writeln('dry run — would upload to $uploadUrl');
     for (final file in files) {
       final arch = _archFromFilename(file.path);
@@ -116,7 +117,7 @@ Future<void> main(List<String> argv) async {
     }
 
     final request = http.MultipartRequest('POST', Uri.parse(uploadUrl))
-      ..headers['Authorization'] = 'Bearer $token'
+      ..headers['Authorization'] = 'Bearer ${token!}'
       ..fields['arch'] = arch
       ..fields['debug_id'] = debugId
       ..files.add(await http.MultipartFile.fromPath('files', file.path));

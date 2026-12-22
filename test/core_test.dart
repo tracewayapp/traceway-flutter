@@ -10,6 +10,7 @@ import 'package:traceway/src/core/ring_buffer.dart';
 import 'package:traceway/src/core/settings.dart';
 import 'package:traceway/src/core/trigger_engine.dart';
 import 'package:traceway/src/sdk_version.dart';
+import 'package:traceway/src/traceway_telemetry.dart';
 
 FieldLookup lookupOf(Map<String, Object?> values) => (key) => values[key];
 
@@ -42,7 +43,20 @@ void main() {
       final e = resolveEndpoints('https://host/api/report');
       expect(e.isOwn('https://host/api/otel/v1/logs'), isTrue);
       expect(e.isOwn('https://host/api/recordings'), isTrue);
+      expect(e.isOwn('https://host/api/recordings?a=1'), isTrue);
+      expect(e.isOwn('https://host/api/recordings/123'), isTrue);
+      expect(e.isOwn('https://host/api/recordings-list'), isFalse);
       expect(e.isOwn('https://host/api/users'), isFalse);
+
+      final routes = TelemetryRoutes.resolve(
+        null,
+        null,
+        TracewayTelemetry(url: 'https://collector.test'),
+      );
+      expect(routes.isOwn('https://collector.test/v1/logs'), isTrue);
+      expect(routes.isOwn('https://collector.test/v1/logs?k=v'), isTrue);
+      expect(routes.isOwn('https://collector.test/v1/logs/batch'), isTrue);
+      expect(routes.isOwn('https://collector.test/v1/logs-archive'), isFalse);
     });
 
     test('recognises its own requests whatever the case of the host or a default port', () {
@@ -325,6 +339,30 @@ void main() {
       expect(control.modeFor('network'), Mode.buffer);
       now = 1001;
       expect(control.modeFor('console'), Mode.buffer);
+    });
+
+    test('hasReplayOverride tracks active replay overrides while enabled', () {
+      var now = 0;
+      final control = ControlState(
+        defaultSettings(),
+        ceilingsFrom(screenCapture: true),
+        now: () => now,
+      );
+      expect(control.hasReplayOverride, isFalse);
+      control.addOverride(StreamOverride(signals: ['*'], untilMs: 1000));
+      expect(control.hasReplayOverride, isFalse);
+      control.addOverride(
+          StreamOverride(signals: const [], untilMs: 2000, replay: true));
+      expect(control.hasReplayOverride, isTrue);
+      control.applyRemote(parseSettingsDocument('{"enabled":false}'));
+      expect(control.hasReplayOverride, isFalse);
+      control.applyRemote(parseSettingsDocument(
+          '{"enabled":true,"limits":{"replay":"buffer"}}'));
+      expect(control.hasReplayOverride, isTrue);
+      expect(control.replayMode, Mode.buffer,
+          reason: 'limits.replay still caps replayMode');
+      now = 2001;
+      expect(control.hasReplayOverride, isFalse);
     });
 
     test('kill switch turns everything off', () {

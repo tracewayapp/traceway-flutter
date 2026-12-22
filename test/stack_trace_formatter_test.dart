@@ -52,5 +52,16 @@ void main() {
       final result = formatException(error, trace);
       expect(result, contains('_Exception: Exception: test'));
     });
+
+    test('survives a StackTrace whose toString throws', () {
+      final result = formatException(StateError('boom'), _ThrowingStackTrace());
+      expect(result, contains('StateError: Bad state: boom'));
+      expect(result, contains("Instance of '_ThrowingStackTrace'"));
+    });
   });
+}
+
+class _ThrowingStackTrace implements StackTrace {
+  @override
+  String toString() => throw StateError('hostile stack trace');
 }

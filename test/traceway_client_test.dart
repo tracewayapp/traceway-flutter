@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,7 +10,9 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:traceway/src/core/settings.dart';
 import 'package:traceway/src/events/traceway_event.dart';
+import 'package:traceway/src/opamp/messages.dart';
 import 'package:traceway/src/persistence/buffer_persistence.dart';
+import 'package:traceway/src/replay/replay_source.dart';
 import 'package:traceway/src/traceway_client.dart';
 import 'package:traceway/src/traceway_options.dart';
 
@@ -1059,5 +1062,340 @@ void main() {
       expect(TracewayClient.instance, isNull);
       h.client.captureException(StateError('after shutdown'));
     });
+
+    test(
+        'dashboard capture and trigger replay overrides stream even when '
+        'replay.sessionSampleRate is 0, while limits.replay still caps',
+        () async {
+      final until = DateTime.now().add(const Duration(minutes: 5));
+      var stage = 0;
+      final h = await startHarness(
+        options: const TracewayOptions(
+          screenCapture: true,
+          collection: {
+            'replay': {'mode': 'stream', 'sessionSampleRate': 0.0},
+          },
+        ),
+        handler: (request) async {
+          if (!request.url.path.endsWith('/opamp')) return null;
+          if (stage == 1) {
+            return opampConfig({
+              'replay': {'mode': 'stream', 'sessionSampleRate': 0.0},
+              'captures': [
+                {
+                  'id': 'cap-override',
+                  'until': until.toUtc().toIso8601String(),
+                  'lookbackSeconds': 0,
+                  'signals': ['*'],
+                  'replay': true,
+                }
+              ],
+            }, [11]);
+          }
+          if (stage == 2) {
+            return opampConfig({
+              'replay': {'mode': 'stream', 'sessionSampleRate': 0.0},
+              'limits': {'replay': 'buffer'},
+              'captures': [
+                {
+                  'id': 'cap-override',
+                  'until': until.toUtc().toIso8601String(),
+                  'lookbackSeconds': 0,
+                  'signals': ['*'],
+                  'replay': true,
+                }
+              ],
+            }, [12]);
+          }
+          return null;
+        },
+      );
+      h.client.replaySource = FakeReplaySource();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // sessionSampleRate 0.0 keeps normal streaming in buffer mode.
+      expect(h.client.replay.mode, Mode.buffer);
+
+      // Dashboard capture with replay: true overrides sessionSampleRate.
+      stage = 1;
+      await h.client.refreshConfig();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(h.client.replay.mode, Mode.stream);
+
+      // limits.replay still caps replayMode to buffer.
+      stage = 2;
+      await h.client.refreshConfig();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(h.client.replay.mode, Mode.buffer);
+
+      // Trigger startReplay and capture(replay: true) also stream at rate 0.
+      for (final action in [
+        {'type': 'startReplay', 'durationSeconds': 60},
+        {
+          'type': 'capture',
+          'durationSeconds': 60,
+          'lookbackSeconds': 0,
+          'replay': true,
+        },
+      ]) {
+        await TracewayClient.resetForTest();
+        final triggered = await startHarness(
+          options: TracewayOptions(
+            remoteConfig: false,
+            screenCapture: true,
+            collection: {
+              'replay': {'mode': 'stream', 'sessionSampleRate': 0.0},
+              'triggers': [
+                {
+                  'id': 't-replay',
+                  'steps': [
+                    {
+                      'match': {
+                        'key': 'event.name',
+                        'op': 'eq',
+                        'value': 'go_stream',
+                      }
+                    }
+                  ],
+                  'actions': [action],
+                }
+              ],
+            },
+          ),
+        );
+        triggered.client.replaySource = FakeReplaySource();
+        expect(triggered.client.replay.mode, Mode.buffer);
+        triggered.client.track('go_stream');
+        expect(triggered.client.replay.mode, Mode.stream,
+            reason: '${action['type']}');
+      }
+    });
+
+    test(
+        'cached captures are not confirmed on failed initial OpAMP poll, '
+        'and are confirmed once the server responds or returns 404', () async {
+      final dir = Directory.systemTemp.createTempSync('traceway_cap_confirm');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final until = DateTime.now().add(const Duration(minutes: 10));
+      final cachedDoc = jsonEncode({
+        'schemaVersion': 1,
+        'captures': [
+          {
+            'id': 'cap-cached',
+            'until': until.toUtc().toIso8601String(),
+            'lookbackSeconds': 60,
+            'signals': ['*'],
+          }
+        ],
+      });
+
+      Future<void> seedCache() async {
+        final seed = await startHarness(
+            options: const TracewayOptions(remoteConfig: false),
+            stateDirectory: dir);
+        await seed.client.shutdown();
+        final file = File('${dir.path}/state.json');
+        final state = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
+        state['config'] = {'hash': '0102', 'body': cachedDoc};
+        state.remove('captures');
+        file.writeAsStringSync(jsonEncode(state));
+      }
+
+      // 503 with Retry-After: 1 must NOT confirm on initial failure, then
+      // confirms once the retry succeeds with 200.
+      await seedCache();
+      var pollCount = 0;
+      var h = await startHarness(
+        options: const TracewayOptions(),
+        stateDirectory: dir,
+        handler: (request) async {
+          if (!request.url.path.endsWith('/opamp')) return null;
+          pollCount++;
+          if (pollCount == 1) {
+            return http.Response('', 503, headers: {'retry-after': '1'});
+          }
+          return http.Response.bytes(
+              encodeServerToAgent(heartbeatIntervalSeconds: 300), 200);
+        },
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await h.client.flush();
+      expect(h.named('traceway.capture.started'), isEmpty,
+          reason: '503 must not confirm cached captures');
+
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      await h.client.flush();
+      expect(
+        h.named('traceway.capture.started')
+            .map((r) => attr(r, 'traceway.capture.id')),
+        ['cap-cached'],
+        reason: 'subsequent 200 confirms and runs cached capture',
+      );
+
+      // 401 and 403 must NOT confirm cached captures.
+      for (final status in [401, 403]) {
+        await TracewayClient.resetForTest();
+        await seedCache();
+        h = await startHarness(
+          options: const TracewayOptions(),
+          stateDirectory: dir,
+          handler: (request) async => request.url.path.endsWith('/opamp')
+              ? http.Response('', status)
+              : null,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await h.client.flush();
+        expect(h.named('traceway.capture.started'), isEmpty,
+            reason: 'HTTP $status must not confirm cached captures');
+      }
+
+      // 404 (OpAMP unsupported) confirms cached captures.
+      await TracewayClient.resetForTest();
+      await seedCache();
+      h = await startHarness(
+        options: const TracewayOptions(),
+        stateDirectory: dir,
+        handler: (request) async => request.url.path.endsWith('/opamp')
+            ? http.Response('', 404)
+            : null,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await h.client.flush();
+      expect(
+        h.named('traceway.capture.started')
+            .map((r) => attr(r, 'traceway.capture.id')),
+        ['cap-cached'],
+      );
+    });
+
+    test('shutdown waits for final replay segment before emitting session.end',
+        () async {
+      final h = await startHarness(
+        options: const TracewayOptions(
+          remoteConfig: false,
+          screenCapture: true,
+          collection: {
+            'replay': {'mode': 'stream', 'sessionSampleRate': 1.0},
+          },
+        ),
+      );
+      final source = _DelayedReplaySource(const Duration(milliseconds: 80));
+      h.client.replaySource = source;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await h.client.shutdown();
+
+      final end = h.named('session.end').single;
+      expect(attr(end, 'traceway.collection.events'), greaterThanOrEqualTo(1));
+      expect(attr(end, 'traceway.collection.bytes'), greaterThan(0));
+      expect(h.recordingBodies, isNotEmpty);
+    });
+
+    test(
+        'idle expiry caps final replay segment at endedAt and includes it in '
+        'session.end counters', () async {
+      TracewayClient.sessionInactivityOverride =
+          const Duration(milliseconds: 80);
+      addTearDown(() => TracewayClient.sessionInactivityOverride = null);
+      final h = await startHarness(
+        options: const TracewayOptions(
+          remoteConfig: false,
+          screenCapture: true,
+          collection: {
+            'replay': {'mode': 'stream', 'sessionSampleRate': 1.0},
+          },
+        ),
+      );
+      final source = _DelayedReplaySource(const Duration(milliseconds: 50));
+      h.client.replaySource = source;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      h.client.markActivity();
+      final lastActivityMs = DateTime.now().millisecondsSinceEpoch;
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      // Triggers SessionManager.check() -> _onSessionEnd -> _open().
+      h.client.markActivity();
+      await h.client.flush();
+
+      final end = h.named('session.end').single;
+      expect(attr(end, 'traceway.collection.events'), 1);
+      expect(attr(end, 'traceway.collection.bytes'), greaterThan(0));
+      expect(source.captures, hasLength(1));
+      expect(
+        source.captures.single.until!.millisecondsSinceEpoch,
+        lessThanOrEqualTo(lastActivityMs + 25),
+        reason: 'segment end must be capped at idle endedAt, not check time',
+      );
+    });
+
+    test('shutdown closes owned http.Client and preserves injected http.Client',
+        () async {
+      var ownedCloses = 0;
+      await HttpOverrides.runZoned(() async {
+        final client = await TracewayClient.initializeForTest(
+          connectionString,
+          const TracewayOptions(
+              remoteConfig: false, captureMetrics: false, sessions: false),
+          overrides: TracewayTestOverrides(
+            logExporter: InMemoryLogExporter(),
+          ),
+        );
+        await client.shutdown();
+      }, createHttpClient: (context) => _CloseCountingHttpClient(() => ownedCloses++));
+      expect(ownedCloses, 1);
+
+      var injectedCloses = 0;
+      final injected = _CloseCountingClient(() => injectedCloses++);
+      final client = await TracewayClient.initializeForTest(
+        connectionString,
+        const TracewayOptions(
+            remoteConfig: false, captureMetrics: false, sessions: false),
+        overrides: TracewayTestOverrides(
+          logExporter: InMemoryLogExporter(),
+          httpClient: injected,
+        ),
+      );
+      await client.shutdown();
+      expect(injectedCloses, 0);
+      injected.close();
+    });
   });
+}
+
+class _DelayedReplaySource extends FakeReplaySource {
+  _DelayedReplaySource(this.delay);
+  final Duration delay;
+
+  @override
+  Future<SessionRecordingPayload?> captureRecording(
+    String clipId, {
+    DateTime? since,
+    DateTime? until,
+  }) async {
+    await Future<void>.delayed(delay);
+    return super.captureRecording(clipId, since: since, until: until);
+  }
+}
+
+class _CloseCountingClient extends http.BaseClient {
+  _CloseCountingClient(this.onClose);
+  final void Function() onClose;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async =>
+      http.StreamedResponse(const Stream.empty(), 200);
+
+  @override
+  void close() {
+    onClose();
+    super.close();
+  }
+}
+
+class _CloseCountingHttpClient implements HttpClient {
+  _CloseCountingHttpClient(this.onClose);
+  final void Function() onClose;
+
+  @override
+  void close({bool force = false}) => onClose();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

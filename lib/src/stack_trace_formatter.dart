@@ -1,3 +1,5 @@
+import 'guarded.dart';
+
 final _framePattern = RegExp(
   r'#(\d+)\s+(.+?)\s+\((.+?)(?::(\d+)(?::(\d+))?)?\)',
 );
@@ -17,14 +19,14 @@ String? extractBuildId(String raw) =>
     _buildIdPattern.firstMatch(raw)?.group(1)?.toLowerCase();
 
 String formatException(Object error, StackTrace stackTrace,
-    {String? message}) {
+    {String? message, String? rawStackTrace}) {
   final errorType = error.runtimeType.toString();
-  final errorMessage = message ?? error.toString();
+  final errorMessage = message ?? safeToString(error);
 
   final buffer = StringBuffer();
   buffer.writeln('$errorType: $errorMessage');
 
-  final raw = stackTrace.toString();
+  final raw = rawStackTrace ?? safeToString(stackTrace);
   var frames = 0;
   void frame(String function_, String file, String? lineNum, String? col) {
     frames++;

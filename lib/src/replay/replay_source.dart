@@ -45,6 +45,19 @@ abstract class ReplaySource {
   });
 }
 
+/// A [ReplaySource] whose clips depend on the target session (such as its
+/// per-session image budget), which may differ from the currently active
+/// session during session-end or background-retry encoding. Kept out of the
+/// public [ReplaySource] interface implemented by video add-ons.
+abstract interface class SessionScopedReplaySource {
+  Future<SessionRecordingPayload?> captureRecording(
+    String clipId, {
+    DateTime? since,
+    DateTime? until,
+    String? sessionId,
+  });
+}
+
 /// One screen-recording clip, as a [ReplaySource] hands it to the
 /// controller: a video clip or a wireframe recording.
 class SessionRecordingPayload {

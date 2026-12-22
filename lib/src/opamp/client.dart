@@ -44,6 +44,7 @@ class OpampHttpClient {
     required this.onRemoteConfig,
     Uint8List? appliedConfigHash,
     this.onInstanceUidChange,
+    this.onConnected,
     this.onStopped,
     int defaultPollIntervalMs = 300000,
     int minPollIntervalMs = _minPollIntervalMs,
@@ -77,6 +78,10 @@ class OpampHttpClient {
   final AgentDescription Function() describe;
   final ApplyResult Function(RemoteConfig config) onRemoteConfig;
   final void Function(Uint8List uid)? onInstanceUidChange;
+
+  /// Called after each HTTP 2xx server response has been handled (including
+  /// applying any remote config it carried).
+  final void Function()? onConnected;
 
   /// Called once with the HTTP status when the server rejects the client for
   /// good (bad credentials or no OpAMP support).
@@ -254,6 +259,7 @@ class OpampHttpClient {
       );
       reportNow = true;
     }
+    guarded('opamp connected', () => onConnected?.call());
     // The server answers a poll it cannot evaluate with ReportFullState; this
     // client always sends its full state, so it only needs to poll again. A
     // freshly applied config is reported straight away for the same reason.
