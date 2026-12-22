@@ -30,9 +30,10 @@ if [ "$kb" -gt "$max_kb" ]; then
   echo "check_pub_archive: the archive is $number $unit, over the $max_kb KB allowed" >&2
   status=1
 fi
-# The tree the dry run prints: top-level entries are not indented.
-for unwanted in '^[├└]── test$' '^[├└]── tool$' '^[├└]── publish\.sh' 'integration_test' '\.mp4 \(' '^[├└]── packages$' '^[├└]── fieldtest$'; do
-  if printf '%s\n' "$out" | grep -Eq "$unwanted"; then
+# Top-level entries in the dry run are not indented. Use a here-string
+# so an early match by grep -q cannot break a writer under pipefail.
+for unwanted in '^[├└]── test$' '^[├└]── tool$' '^[├└]── publish\.sh' 'integration_test' 'benchmark_.*_test\.dart' '\.mp4 \(' '^[├└]── packages$' '^[├└]── fieldtest$'; do
+  if grep -Eq "$unwanted" <<< "$out"; then
     echo "check_pub_archive: the archive holds what .pubignore should keep out ($unwanted)" >&2
     status=1
   fi

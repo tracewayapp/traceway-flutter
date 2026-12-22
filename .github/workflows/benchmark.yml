@@ -310,38 +310,11 @@ jobs:
           github.event.inputs.device_tier == 'all' ||
           github.event.inputs.device_tier == matrix.tier
         run: |
-          # Primary: look for the file written by the harness via --directories-to-pull
-          PULLED_FILE=$(find ./results -path "*/sdcard/Download/benchmark_results.jsonl" -type f 2>/dev/null | head -1)
-          if [ -n "$PULLED_FILE" ] && [ -s "$PULLED_FILE" ]; then
-            echo "=== Found pulled results file: $PULLED_FILE ==="
-            grep -h "BENCHMARK_RESULT:" "$PULLED_FILE" | sed 's/.*BENCHMARK_RESULT://' \
+          # A previous installation can leave a stale backup in Download.
+          LC_ALL=C grep -rhao 'BENCHMARK_RESULT:[^[:cntrl:]]*' ./results/ | \
+            python3 .github/scripts/extract_benchmark_results.py \
+              "${{ github.run_id }}" android "${{ matrix.device }}" "${{ matrix.api }}" "${{ matrix.label }}" \
               > benchmark_results_android_${{ matrix.device }}.jsonl
-          else
-            echo "=== No pulled file found, falling back to logcat grep ==="
-            echo "Searching all downloaded files for BENCHMARK_RESULT..."
-            grep -r "BENCHMARK_RESULT:" ./results/ 2>/dev/null | head -5 || echo "(no matches in any file)"
-
-            grep -rh "BENCHMARK_RESULT:" ./results/ 2>/dev/null | \
-              sed 's/.*BENCHMARK_RESULT://' \
-              > benchmark_results_android_${{ matrix.device }}.jsonl || true
-          fi
-
-          # Inject device metadata into each result line
-          if [ -s benchmark_results_android_${{ matrix.device }}.jsonl ]; then
-            tmpfile=$(mktemp)
-            while IFS= read -r line; do
-              echo "$line" | python3 -c "
-          import sys, json
-          obj = json.loads(sys.stdin.read())
-          obj['device'] = '${{ matrix.device }}'
-          obj['api_level'] = '${{ matrix.api }}'
-          obj['platform'] = 'android'
-          obj['device_label'] = '${{ matrix.label }}'
-          print(json.dumps(obj))
-          " >> "$tmpfile"
-            done < benchmark_results_android_${{ matrix.device }}.jsonl
-            mv "$tmpfile" benchmark_results_android_${{ matrix.device }}.jsonl
-          fi
 
           LINES=$(wc -l < benchmark_results_android_${{ matrix.device }}.jsonl 2>/dev/null || echo 0)
           echo "--- Results for ${{ matrix.label }}: $LINES data points ---"
@@ -474,27 +447,11 @@ jobs:
           fi
 
           echo ""
-          echo "=== Now extracting matched lines (if any) ==="
-          grep -rhao "BENCHMARK_RESULT:[^[:cntrl:]]*" ./results/ 2>/dev/null | \
-            sed 's/^BENCHMARK_RESULT://' \
-            > benchmark_results_ios_${{ matrix.device }}.jsonl || true
-
-          # Inject device metadata
-          if [ -s benchmark_results_ios_${{ matrix.device }}.jsonl ]; then
-            tmpfile=$(mktemp)
-            while IFS= read -r line; do
-              echo "$line" | python3 -c "
-          import sys, json
-          obj = json.loads(sys.stdin.read())
-          obj['device'] = '${{ matrix.device }}'
-          obj['api_level'] = '${{ matrix.version }}'
-          obj['platform'] = 'ios'
-          obj['device_label'] = '${{ matrix.label }}'
-          print(json.dumps(obj))
-          " >> "$tmpfile"
-            done < benchmark_results_ios_${{ matrix.device }}.jsonl
-            mv "$tmpfile" benchmark_results_ios_${{ matrix.device }}.jsonl
-          fi
+          # A console record can occur in multiple Test Lab artifacts.
+          LC_ALL=C grep -rhao 'BENCHMARK_RESULT:[^[:cntrl:]]*' ./results/ | \
+            python3 .github/scripts/extract_benchmark_results.py \
+              "${{ github.run_id }}" ios "${{ matrix.device }}" "${{ matrix.version }}" "${{ matrix.label }}" \
+              > benchmark_results_ios_${{ matrix.device }}.jsonl
 
           LINES=$(wc -l < benchmark_results_ios_${{ matrix.device }}.jsonl 2>/dev/null || echo 0)
           echo "--- Results for ${{ matrix.label }}: $LINES data points ---"

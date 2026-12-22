@@ -36,7 +36,12 @@ class SimulatedKeyboard extends StatelessWidget {
           final data = MediaQuery.of(context);
           return MediaQuery(
             data: data.copyWith(
-                viewInsets: data.viewInsets.copyWith(bottom: height)),
+              // Keep the keyboard and time picker consistent with the gallery
+              // references regardless of the host desktop's settings.
+              platformBrightness: Brightness.dark,
+              alwaysUse24HourFormat: false,
+              viewInsets: data.viewInsets.copyWith(bottom: height),
+            ),
             child: child!,
           );
         },
@@ -115,6 +120,7 @@ class Driver {
   final _clock = Stopwatch()..start();
   int _lastFrameUs = 0;
   bool _mouseAdded = false;
+  bool _sentTouchMove = false;
   final Set<String> _names = {};
 
   static const _mouse = 77;
@@ -130,8 +136,12 @@ class Driver {
   Size get screen => _view.physicalSize / _view.devicePixelRatio;
   Duration get _stamp => Duration(microseconds: _clock.elapsedMicroseconds);
 
-  void _send(PointerEvent event) =>
-      GestureBinding.instance.handlePointerEvent(event);
+  void _send(PointerEvent event) {
+    if (event is PointerMoveEvent && event.kind == PointerDeviceKind.touch) {
+      _sentTouchMove = true;
+    }
+    GestureBinding.instance.handlePointerEvent(event);
+  }
 
   Future<void> pause([int ms = 600]) =>
       Future<void>.delayed(Duration(milliseconds: ms));
@@ -452,6 +462,7 @@ class Driver {
           'at': at,
           'settled': settled,
           'animating': !settle,
+          'sentTouchMove': _sentTouchMove,
           'shows': shows,
           'hides': hides,
           'ignore': _rects(ignore),

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:dartastic_opentelemetry/dartastic_opentelemetry.dart'
@@ -26,9 +25,6 @@ final bool _useRealBackend = _dsn.isNotEmpty;
 final String _connectionString =
     _useRealBackend ? _dsn : 'benchmark-token@http://localhost:9999/noop';
 
-/// Tracks which scenario is running so the no-op transport can tag payload metrics.
-String _currentScenario = '';
-
 class _NoOpLogExporter implements LogRecordExporter {
   @override
   Future<ExportResult> export(List<ReadableLogRecord> logRecords) async =>
@@ -46,36 +42,6 @@ class _NoOpSpanExporter implements SpanExporter {
   Future<void> forceFlush() async {}
   @override
   Future<void> shutdown() async {}
-}
-
-/// With a real DSN the SDK talks to the backend. Without one, telemetry is
-/// discarded and replay uploads are measured (the clip is already gzipped,
-/// which is the cost worth tracking) and dropped.
-/// App vitals (frame timings, the hang watchdog, start) run as in an app.
-TracewayTestOverrides _overrides({Directory? stateDirectory}) {
-  if (_useRealBackend) {
-    return TracewayTestOverrides(stateDirectory: stateDirectory, appVitals: true);
-  }
-  return TracewayTestOverrides(
-    stateDirectory: stateDirectory,
-    appVitals: true,
-    logExporter: _NoOpLogExporter(),
-    spanExporter: _NoOpSpanExporter(),
-    httpClient: MockClient((request) async {
-      if (request.url.path.endsWith('/api/recordings')) {
-        final line = 'BENCHMARK_RESULT:${jsonEncode({
-              'scenario': _currentScenario,
-              'metric': 'payload_gzip_bytes',
-              'value': request.bodyBytes.length,
-              'unit': 'bytes',
-              'ts': DateTime.now().toUtc().toIso8601String(),
-            })}';
-        // ignore: avoid_print
-        print(line);
-      }
-      return http.Response('{}', 200);
-    }),
-  );
 }
 
 /// Pumps frames for [duration], driving the engine at ~60 fps.
@@ -335,37 +301,40 @@ class _VideoContent extends StatelessWidget {
 Future<void> _scrollInteraction(WidgetTester tester) async {
   _showStatus('Fling scrolling down...');
   final listFinder = find.byKey(const Key('stressList'));
-  if (listFinder.evaluate().isNotEmpty) {
-    await tester.fling(listFinder, const Offset(0, -3000), 2000);
-    await _pumpFor(tester, const Duration(seconds: 1));
+  await tester.fling(listFinder, const Offset(0, -3000), 2000);
+  await _pumpFor(tester, const Duration(seconds: 1));
 
-    _showStatus('Fling scrolling back up...');
-    await tester.fling(listFinder, const Offset(0, 3000), 2000);
-    await _pumpFor(tester, const Duration(milliseconds: 500));
-  }
+  _showStatus('Fling scrolling back up...');
+  await tester.fling(listFinder, const Offset(0, 3000), 2000);
+  await _pumpFor(tester, const Duration(milliseconds: 500));
 }
 
-/// Tap first ListTile, navigate to detail page, navigate back.
-Future<void> _navInteraction(WidgetTester tester) async {
+/// Open the first tappable item and return to the list.
+Future<void> navigateBenchmarkList(WidgetTester tester) async {
   _showStatus('Navigating to detail page...');
-  final firstTile = find.byType(ListTile).first;
-  if (firstTile.evaluate().isNotEmpty) {
-    await tester.tap(firstTile);
-    await _pumpFor(tester, const Duration(milliseconds: 500));
+  // A fling can still be absorbing taps, and the first built row can be
+  // cached outside the viewport. Only measure a completed round trip.
+  await tester.pumpAndSettle(
+    const Duration(milliseconds: 16),
+    EnginePhase.sendSemanticsUpdate,
+    const Duration(seconds: 5),
+  );
+  final list = find.byKey(const Key('stressList'));
+  final tiles = find.descendant(of: list, matching: find.byType(ListTile));
+  await tester.tap(tiles.hitTestable().first);
+  await _pumpFor(tester, const Duration(milliseconds: 500));
+  expect(list, findsNothing);
 
-    _showStatus('Navigating back...');
-    final backButton = find.byType(BackButton);
-    if (backButton.evaluate().isNotEmpty) {
-      await tester.tap(backButton);
-      await _pumpFor(tester, const Duration(milliseconds: 500));
-    }
-  }
+  _showStatus('Navigating back...');
+  await tester.tap(find.byType(BackButton));
+  await _pumpFor(tester, const Duration(milliseconds: 500));
+  expect(list, findsOneWidget);
 }
 
 /// Combined scroll + navigation stress test.
 Future<void> _stressInteractions(WidgetTester tester) async {
   await _scrollInteraction(tester);
-  await _navInteraction(tester);
+  await navigateBenchmarkList(tester);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -468,93 +437,74 @@ Future<List<BenchmarkMetric>> runScenario({
 
   final hasCapture = cfg == SdkConfig.sdkCapture || cfg == SdkConfig.sdkCaptureDisk;
   final hasSdk = cfg != SdkConfig.noSdk;
-  _currentScenario = scenario;
-
-  // ── Phase 1: SDK setup ──────────────────────────────────────────────
-  Directory? storeDir;
-
-  switch (cfg) {
-    case SdkConfig.noSdk:
-      break;
-
-    case SdkConfig.sdkNoCapture:
-      _showStatus('Initializing SDK (no capture)...');
-      await TracewayClient.initializeForTest(
-        _connectionString,
-        const TracewayOptions(screenCapture: false, debug: false),
-        overrides: _overrides(),
-      );
-      _showSnackbar('SDK initialized (capture OFF)', color: Colors.blue);
-      break;
-
-    case SdkConfig.sdkCapture:
-      _showStatus('Initializing SDK (screen capture ON)...');
-      await TracewayClient.initializeForTest(
-        _connectionString,
-        const TracewayOptions(
-          screenCapture: true,
-          debug: false,
-          fps: 15,
-          maxBufferFrames: 150,
-          capturePixelRatio: 0.75,
-        ),
-        overrides: _overrides(),
-      );
-      _showSnackbar('SDK initialized (capture ON)', color: Colors.orange);
-      break;
-
-    case SdkConfig.sdkCaptureDisk:
-      storeDir = await Directory.systemTemp.createTemp('traceway_bench_');
-      _showStatus('Initializing SDK (capture + disk)...');
-      await TracewayClient.initializeForTest(
-        _connectionString,
-        const TracewayOptions(
-          screenCapture: true,
-          debug: false,
-          fps: 15,
-          maxBufferFrames: 150,
-          capturePixelRatio: 0.75,
-          persistToDisk: true,
-        ),
-        overrides: _overrides(stateDirectory: storeDir),
-      );
-      _showSnackbar('SDK initialized (capture + disk)', color: Colors.orange);
-      break;
-  }
-
-
-  // ── Phase 2: Render widget tree ─────────────────────────────────────
-  VideoPlayerController? videoController;
-  Widget content;
-
-  if (wl == Workload.videoPlayback || wl == Workload.videoPlaybackBurst) {
-    _showStatus('Loading video...');
-    videoController = VideoPlayerController.asset(
-      'assets/videos/BigBuckBunny_15snonSeg.mp4',
-    );
-    await videoController.initialize();
-    await videoController.setLooping(false);
-    content = _VideoContent(controller: videoController);
-  } else {
-    content = const _StressContent();
-  }
-
-  final shell = _BenchmarkShell(scenarioName: displayName, child: content);
-  final rootWidget = hasSdk ? Traceway(child: shell) : shell;
-
   final collector = BenchmarkCollector();
-  final sw = Stopwatch()..start();
-  collector.snapshotMemoryStart();
-  collector.startFrameTiming();
-
-  await tester.pumpWidget(rootWidget);
-  await _pumpFor(tester, const Duration(milliseconds: 500));
-
-  // ── Phase 3: Execute workload ───────────────────────────────────────
-  var captureTimes = <int>[];
   final metrics = <BenchmarkMetric>[];
+  BenchmarkHttpClient? transport;
+  Directory? storeDir;
+  VideoPlayerController? videoController;
 
   try {
+    // ── Phase 1: SDK setup ────────────────────────────────────────────
+    if (hasSdk) {
+      final disk = cfg == SdkConfig.sdkCaptureDisk;
+      if (disk) storeDir = await Directory.systemTemp.createTemp('traceway_bench_');
+      transport = BenchmarkHttpClient(
+        _useRealBackend ? http.Client() : MockClient((_) async => http.Response('{}', 200)),
+        scenario,
+        metrics.add,
+      );
+      _showStatus('Initializing ${_configLabels[cfg]}...');
+      await TracewayClient.initializeForTest(
+        _connectionString,
+        TracewayOptions(
+          screenCapture: hasCapture,
+          debug: false,
+          fps: 15,
+          maxBufferFrames: 150,
+          capturePixelRatio: 0.75,
+          persistToDisk: disk,
+        ),
+        overrides: TracewayTestOverrides(
+          stateDirectory: storeDir,
+          appVitals: true,
+          httpClient: transport,
+          logExporter: _useRealBackend ? null : _NoOpLogExporter(),
+          spanExporter: _useRealBackend ? null : _NoOpSpanExporter(),
+        ),
+      );
+      _showSnackbar(
+        '${_configLabels[cfg]} initialized',
+        color: hasCapture ? Colors.orange : Colors.blue,
+      );
+    }
+
+    // ── Phase 2: Render widget tree ───────────────────────────────────
+    Widget content;
+
+    if (wl == Workload.videoPlayback || wl == Workload.videoPlaybackBurst) {
+      _showStatus('Loading video...');
+      videoController = VideoPlayerController.asset(
+        'assets/videos/BigBuckBunny_15snonSeg.mp4',
+      );
+      await videoController.initialize().timeout(const Duration(seconds: 30));
+      await videoController.setLooping(false);
+      content = _VideoContent(controller: videoController);
+    } else {
+      content = const _StressContent();
+    }
+
+    final shell = _BenchmarkShell(scenarioName: displayName, child: content);
+    final rootWidget = hasSdk ? Traceway(child: shell) : shell;
+
+    final sw = Stopwatch()..start();
+    collector.snapshotMemoryStart();
+    collector.startFrameTiming();
+
+    await tester.pumpWidget(rootWidget);
+    await _pumpFor(tester, const Duration(milliseconds: 500));
+
+    // ── Phase 3: Execute workload ───────────────────────────────────────
+    var captureTimes = <int>[];
     switch (wl) {
       case Workload.idle:
         _showStatus('Idle rendering...');
@@ -568,7 +518,7 @@ Future<List<BenchmarkMetric>> runScenario({
         break;
 
       case Workload.navigation:
-        await _navInteraction(tester);
+        await navigateBenchmarkList(tester);
         _showStatus('Settling...');
         await _pumpFor(tester, const Duration(seconds: 3));
         break;
@@ -622,7 +572,7 @@ Future<List<BenchmarkMetric>> runScenario({
         break;
 
       case Workload.navigationBurst:
-        await _navInteraction(tester);
+        await navigateBenchmarkList(tester);
         if (hasCapture) {
           _showStatus('Filling capture buffer...');
           await _pumpFor(tester, const Duration(seconds: 8));
@@ -649,6 +599,12 @@ Future<List<BenchmarkMetric>> runScenario({
     }
 
     // ── Phase 4: Collect metrics ──────────────────────────────────────
+    if (videoController != null) {
+      final video = videoController.value;
+      expect(video.hasError, isFalse, reason: video.errorDescription);
+      expect(video.position, greaterThan(Duration.zero),
+          reason: 'The video must advance before we count the workload.');
+    }
     _showStatus('Collecting metrics...');
     await tester.pump();
 
@@ -664,40 +620,20 @@ Future<List<BenchmarkMetric>> runScenario({
     return metrics;
   } finally {
     // ── Phase 5: Cleanup ──────────────────────────────────────────────
-    if (videoController != null) {
-      await videoController.pause();
-      await videoController.dispose();
-    }
-
-    if (hasSdk && TracewayClient.instance != null) {
-      try {
-        await TracewayClient.instance!.flush(3000);
-      } catch (_) {}
-      await TracewayClient.resetForTest();
-    }
-
-    if (storeDir != null && storeDir.existsSync()) {
-      var totalMp4Bytes = 0;
-      for (final entity in storeDir.listSync()) {
-        if (entity is! File || !entity.path.endsWith('.json')) continue;
+    collector.cancelFrameTiming();
+    try {
+      if (hasSdk && TracewayClient.instance != null) {
         try {
-          final data = jsonDecode(entity.readAsStringSync()) as Map<String, dynamic>;
-          final recording = data['recording'] as Map<String, dynamic>?;
-          if (recording == null) continue;
-          final events = recording['events'] as List?;
-          if (events == null) continue;
-          for (final event in events) {
-            final b64 = (event as Map)['data'] as String?;
-            if (b64 != null) totalMp4Bytes += base64Decode(b64).length;
-          }
-        } catch (_) {}
+          await TracewayClient.instance!.flush(3000);
+        } finally {
+          await TracewayClient.resetForTest();
+        }
       }
-      if (totalMp4Bytes > 0) {
-        final size = totalMp4Bytes;
-        metrics.add(BenchmarkMetric(scenario: scenario, metric: 'mp4_bytes', value: size.toDouble(), unit: 'bytes'));
-      }
-
-      storeDir.deleteSync(recursive: true);
+    } finally {
+      transport?.close();
+      if (storeDir != null && storeDir.existsSync()) storeDir.deleteSync(recursive: true);
+      // A stalled platform decoder must not hold up the remaining tests.
+      await videoController?.dispose().timeout(const Duration(seconds: 5));
     }
   }
 }

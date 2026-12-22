@@ -438,9 +438,14 @@ class _ProductCell extends StatelessWidget {
               Text(L.price(p.priceCents), style: const TextStyle(fontWeight: FontWeight.w700)),
               if (p.compareAtCents != null && p.compareAtCents! > p.priceCents) ...[
                 const SizedBox(width: 6),
-                Text(L.price(p.compareAtCents!),
-                    style: const TextStyle(
-                        fontSize: 12, color: Colors.grey, decoration: TextDecoration.lineThrough)),
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(L.price(p.compareAtCents!),
+                        style: const TextStyle(
+                            fontSize: 12, color: Colors.grey, decoration: TextDecoration.lineThrough)),
+                  ),
+                ),
               ],
             ]),
           ),

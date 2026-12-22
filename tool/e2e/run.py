@@ -34,6 +34,9 @@ at each point:
      project's default Flutter Performance dashboard exists and its widgets
      chart them
 
+Use a test project. The run writes telemetry and targets temporary rules
+and captures at its own installation. Existing rules can affect the results.
+
   python3 tool/e2e/run.py --base http://127.0.0.1:8082 --email .. --password .. \\
       [--storage <backend STORAGE_PATH>] [--otelcol <otelcol binary>] -- <app command>
 
@@ -54,14 +57,16 @@ from android import AndroidApp
 FPS = 15
 MAX_CLIP_SECONDS = 10.5  # 150 frames at 15 fps, plus rounding
 JOURNEY_CAPTURE_SECONDS = 30
-DEFAULT_STATE_DIR = os.path.expanduser('~/.local/share/com.example.traceway_example/traceway_v2')
 
 
 class Api:
     def __init__(self, base, email, password, project_name):
         self.base = base.rstrip('/')
         self.jwt = None
-        _, body = self.call('POST', '/api/login', {'email': email, 'password': password}, project=False)
+        self.pending_deletes = set()
+        status, body = self.call('POST', '/api/login', {'email': email, 'password': password}, project=False)
+        if status != 200:
+            sys.exit(f'login failed: {status} {body}')
         self.jwt = body['token']
         flutter = [p for p in body['projects'] if p['framework'] == 'flutter'
                    and (not project_name or p['name'] == project_name)]
@@ -84,6 +89,32 @@ class Api:
                 return r.status, (json.loads(raw) if raw else None)
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode(errors='replace')[:400]
+
+    def create_config(self, kind, body):
+        # Even a failed run must leave the project's other rules and captures alone.
+        path = f'/api/sdk-config/{kind}'
+        status, result = self.call('POST', path, body)
+        if status in (200, 201):
+            if not isinstance(result, dict) or not result.get('id'):
+                raise ValueError(f'{path} returned no id for cleanup')
+            self.pending_deletes.add(f"{path}/{result['id']}")
+        return status, result
+
+    def remove_config(self, path):
+        if path not in self.pending_deletes:
+            raise ValueError(f'not created by this run: {path}')
+        status, _ = self.call('DELETE', path)
+        if status in (200, 204, 404):
+            self.pending_deletes.remove(path)
+        return status
+
+    def cleanup(self, check):
+        for path in list(self.pending_deletes):
+            try:
+                status = self.remove_config(path)
+                check(status in (200, 204, 404), f'cleaned up {path}', str(status))
+            except (OSError, ValueError) as error:
+                check(False, f'cleaned up {path}', str(error))
 
     def page(self, path, since, extra=None):
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -116,16 +147,32 @@ def attrs(record):
     return record.get('logAttributes') or {}
 
 
+def session_spans(api, since, session_id, path=None):
+    filters = [{'key': 'session.id', 'value': session_id}]
+    if path:
+        filters.append({'key': 'url.full', 'value': path, 'contains': True})
+    return api.page('/api/spans/search', since, {'attributeFilters': filters})
+
+
 def snapshot(api, since, instance):
-    logs = [r for r in api.page('/api/logs', since)
-            if (r.get('resourceAttributes') or {}).get('service.instance.id') == instance]
+    identity = {'key': 'service.instance.id', 'value': instance}
+    logs = api.page('/api/logs', since, {'attributeFilters': [dict(identity, scope='resource')]})
     names = {}
     for r in logs:
         names.setdefault(event_name(r) or '(console)', []).append(r)
-    spans = api.page('/api/spans/search', since)
-    issues = api.page('/api/exception-stack-traces', since, {'orderBy': 'last_seen'})
-    sessions = [s for s in api.page('/api/sessions', since)
-                if (s.get('attributes') or {}).get('service.instance.id') == instance]
+    sessions = api.page('/api/sessions', since, {'attributeFilters': [identity]})
+    # Span search results omit attributes. Filter before pagination, even
+    # when another copy of this SDK is using the same project.
+    spans = [span for session in sessions for span in session_spans(api, since, session['id'])]
+    # The issue list is grouped across installations. Resolve the groups
+    # belonging to the occurrence IDs this installation actually sent.
+    hashes = set()
+    for issue_id in {attrs(r).get('traceway.exception.id') for r in logs} - {None}:
+        status, detail = api.call('POST', f'/api/exception-stack-traces/by-id/{issue_id}', {})
+        if status == 200:
+            hashes.add(detail['exception']['exceptionHash'])
+    issues = [group for group in api.page('/api/exception-stack-traces', since, {'orderBy': 'last_seen'})
+              if group['exceptionHash'] in hashes]
     return names, spans, issues, sessions
 
 
@@ -158,10 +205,8 @@ def wireframe_clip(events):
     return 4 in kinds and 2 in kinds, span
 
 
-def segment_count(events):
-    """The full snapshots in a session's concatenated replay events (a video segment is one flutter_video event):
-    each wireframe segment starts with one, and a window size change within it adds another (docs/wireframe.md,
-    Clips and segments), so this is at least the number of clips and segments."""
+def snapshot_count(events):
+    """A window resize adds a full snapshot within the same wireframe segment."""
     return sum(1 for e in events if e.get('type') in (2, 'flutter_video'))
 
 
@@ -178,6 +223,33 @@ def stored_segments(storage, project_id, session_id):
     return dict(sorted(out.items()))
 
 
+class SessionReplay:
+    """One dashboard read, with exact segment counts when local storage is available."""
+
+    def __init__(self, api, session, storage):
+        started = urllib.parse.quote(session['startedAt'])
+        self.status, body = api.call('GET', f"/api/sessions/{session['id']}/recording?startedAt={started}")
+        events = body.get('events') if isinstance(body, dict) else None
+        self.events = events if isinstance(events, list) and all(isinstance(e, dict) for e in events) else []
+        self.segments = stored_segments(storage, api.project['id'], session['id'])
+        self.valid = self.status == 200 and wireframe_clip(self.events)[0]
+        if self.segments is None:
+            self.count = snapshot_count(self.events)
+        else:
+            self.count = len(self.segments)
+            self.valid = (self.valid and self.count > 0 and list(self.segments) == list(range(self.count))
+                          and all(wireframe_clip(s.get('events') or [])[0] for s in self.segments.values()))
+
+    def unchanged_since(self, before):
+        # Two errors or two empty responses would also have equal snapshot counts.
+        return (self.valid and before.valid and self.events == before.events
+                and self.segments == before.segments)
+
+    def __str__(self):
+        unit = 'full snapshots' if self.segments is None else 'segments'
+        return f'HTTP {self.status}, {len(self.events)} events, {self.count} {unit}'
+
+
 def issue_clip(events, storage, project_id, session_id, exception_id):
     """(the issue's replay is one wireframe clip, detail). The clip starts with a Meta and a full snapshot, and a
     window size change adds another pair (a desktop window settles in its first second), so its full snapshots do
@@ -186,10 +258,10 @@ def issue_clip(events, storage, project_id, session_id, exception_id):
     starts = bool(events) and events[0].get('type') == 4
     segments = stored_segments(storage, project_id, session_id)
     if segments is None:
-        return complete and starts, f'{segment_count(events)} full snapshots'
+        return complete and starts, f'{snapshot_count(events)} full snapshots'
     clips = [i for i, s in segments.items() if s.get('exceptionId') == exception_id]
     return complete and starts and len(clips) == 1, f'stored segments of the exception: {clips}, ' \
-                                                    f'{segment_count(events)} full snapshots'
+                                                    f'{snapshot_count(events)} full snapshots'
 
 
 COLLECTOR_PORT = 4318
@@ -317,8 +389,6 @@ def check_other_backend(api, check, collector, echo, launch, wait_phase, state_d
     if state_dir and os.path.isdir(state_dir):
         shutil.rmtree(state_dir)
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=2)
-    issues_before = {i.get('id') or i.get('exceptionHash') for i in
-                     api.page('/api/exception-stack-traces', since - datetime.timedelta(hours=1), {'orderBy': 'last_seen'})}
     metric_requests_before = len(collector.read('metrics'))
     launch(scenario, {'E2E_COLLECTOR': collector.url, 'E2E_ECHO': echo.url})
     instance = wait_phase('start', 90).split('instance=')[1]
@@ -366,10 +436,11 @@ def check_other_backend(api, check, collector, echo, launch, wait_phase, state_d
     check(not [s for s in spans if str(s[1].get('url.full', '')).startswith(collector.url)],
           'the SDK did not record its requests to the collector')
     check(log_line not in bodies(names) and event not in names, 'Traceway received none of these breadcrumbs')
-    check(not [s for s in tw_spans if f'has-organizations?{scenario}' in json.dumps(s)],
+    # A standalone session should have no server record to search by. Use
+    # the ID printed by the app so an orphaned request is still detected.
+    check(not tw_spans and not session_spans(api, since, session),
           'Traceway received no request span')
 
-    new_issues = [i for i in issues if (i.get('id') or i.get('exceptionHash')) not in issues_before]
     in_collector = [r for r in run_logs if r[2] == 'exception']
     if scenario == 'external':
         leaked = collector_events & {'exception', 'traceway.message', 'session.start', 'session.end',
@@ -393,14 +464,23 @@ def check_other_backend(api, check, collector, echo, launch, wait_phase, state_d
           'the collector received the exception with its stack trace')
     check(not {'session.start', 'session.end', 'traceway.session.update'} & collector_events,
           'no Traceway session records were sent')
-    check(not new_issues and not [r for r in names.get('exception', []) if attrs(r).get('session.id') == session],
-          'Traceway received no issue', f'{len(new_issues)} new')
+    leaked = [group for group in api.page('/api/exception-stack-traces', since, {'orderBy': 'last_seen'})
+              if (group.get('stackTrace') or '').startswith(boom)]
+    check(not issues and not leaked and not names.get('exception'),
+          'Traceway received no issue', f'{len(leaked)} matching the standalone error')
     check(not any(s['id'] == session for s in sessions), 'Traceway has no session for the standalone run')
     check(not names, 'Traceway received no record at all from the standalone run', f'{sorted(names)}')
     return {'session': session}
 
 
-def check_metrics(api, since, check):
+def metric_slot(since, android):
+    # Adjacent scripts can share a minute. Keep the labels bounded and
+    # separate simultaneous device and desktop tests of the same project.
+    platform = 'android' if android else 'desktop'
+    return f'{platform}-{int(since.timestamp()) // 30 % 24}'
+
+
+def check_metrics(api, since, check, android=False):
     """Phase 7: the app's performance as client metrics, and the project's default dashboard."""
     print('\n[7] performance metrics and the Flutter Performance dashboard')
     time.sleep(12)  # the server writes client metrics every 10 s
@@ -410,6 +490,7 @@ def check_metrics(api, since, check):
     metrics_since = since.replace(second=0, microsecond=0)
 
     def metric(query):
+        query['tagFilters'] = {'custom.e2e_slot': metric_slot(since, android)}
         now = datetime.datetime.now(datetime.timezone.utc)
         status, body = api.call('POST', '/api/metrics/query', {
             'queries': [query], 'from': metrics_since.isoformat(),
@@ -492,8 +573,7 @@ def main():
     ap.add_argument('--storage', default='')
     ap.add_argument('--otelcol', default='', help='an otelcol binary: runs phases 8 and 9')
     ap.add_argument('--android', metavar='SERIAL', help='run the installed example E2E APK via adb')
-    ap.add_argument('--state-dir', default=DEFAULT_STATE_DIR,
-                    help='the app\'s SDK state, cleared so each run starts fresh')
+    ap.add_argument('--state-dir', help='clear this SDK state directory instead of using an isolated desktop installation')
     ap.add_argument('app', nargs=argparse.REMAINDER)
     args = ap.parse_args()
     app_cmd = [a for a in args.app if a != '--']
@@ -506,23 +586,30 @@ def main():
     api = Api(args.base, args.email, args.password, args.project)
     check = Check()
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=5)
-    for rule in (api.call('GET', '/api/sdk-config/rules')[1] or {}).get('data') or []:
-        api.call('DELETE', f"/api/sdk-config/rules/{rule['id']}")
+    log_dir = tempfile.mkdtemp(prefix='traceway-e2e-app-')
+    data_home = None
+    if not android and args.state_dir is None:
+        # Restarts share this installation. Never reset a developer's own
+        # example app just because it has the same application id.
+        data_home = os.path.join(log_dir, 'data')
+        args.state_dir = os.path.join(data_home, 'com.example.traceway_example', 'traceway_v2')
     if args.state_dir and os.path.isdir(args.state_dir):
         shutil.rmtree(args.state_dir)
 
     phases, lines = {}, []
     proc = None
-    log_dir = tempfile.mkdtemp(prefix='traceway-e2e-app-')
 
     def launch(scenario=None, extra_env=None):
         nonlocal proc
         phases.clear()
         env = dict(os.environ)
-        env.update(extra_env or {})
+        if data_home:
+            env['XDG_DATA_HOME'] = data_home
+        settings = dict(extra_env or {}, E2E_METRIC_SLOT=metric_slot(since, android))
+        env.update(settings)
         if scenario:
             env['E2E_SCENARIO'] = scenario
-        command = android.launch(scenario, extra_env or {}) if android else app_cmd
+        command = android.launch(scenario, settings) if android else app_cmd
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 errors='replace', env=env)
 
@@ -576,6 +663,8 @@ def main():
         check(not spans, 'no HTTP span on the server yet', f'{len(spans)} spans')
         check(not issues, 'no issue yet')
         check(len(sessions) == 1, 'the session exists', f'{len(sessions)} sessions')
+        check(sessions and (sessions[0].get('attributes') or {}).get('user.id') == 'e2e-user',
+              'the session carries the signed-in user before any replay upload')
         check(not any(s.get('hasRecording') for s in sessions), 'no replay uploaded without an exception')
 
         # ---- 2. the exception ----------------------------------------------
@@ -600,7 +689,10 @@ def main():
         check(len(names.get('e2e_event', [])) == 1, 'tracked event flushed')
         check(len(spans) == 1 and spans[0]['spanKind'] == 3 and spans[0]['name'] == 'GET',
               'HTTP client span flushed', f'{len(spans)} spans')
-        check(not [s for s in spans if '/api/otel/' in json.dumps(s) or '/api/recordings' in json.dumps(s)],
+        check(len(sessions) == 1 and len(session_spans(api, since, sessions[0]['id'], '/api/has-organizations')) == 1,
+              'the client span belongs to the scripted request')
+        check(not any(session_spans(api, since, s['id'], path) for s in sessions
+                      for path in ('/api/otel/', '/api/recordings')),
               'the SDK did not record its own requests')
 
         check(len(issues) == 1, 'one issue', f'{len(issues)} issues')
@@ -680,13 +772,17 @@ def main():
         check(JOURNEY_CAPTURE_SECONDS - 6 <= last_streamed <= JOURNEY_CAPTURE_SECONDS + 1,
               'streaming ended with the capture', f'last streamed tick {last_streamed}')
         check('e2e after journey' not in bodies(names), 'logs are buffered again after the capture')
-        segments = stored_segments(args.storage, api.project['id'], session_id)
-        status, rec = api.call('GET', f"/api/sessions/{session_id}/recording?startedAt={urllib.parse.quote(sessions[0]['startedAt'])}")
-        replay = (rec or {}).get('events') or [] if isinstance(rec, dict) else []
-        videos = [None] * segment_count(replay)
-        check(len(videos) >= 4, 'the session has the error clip and the streamed segments', f'{len(videos)} segments')
-        complete, total = wireframe_clip(replay)
+        session = next((s for s in sessions if s['id'] == session_id), None)
+        if session is None:
+            sys.exit('the session linked to the exception is missing after the journey')
+        replay = SessionReplay(api, session, args.storage)
+        check(replay.valid and replay.count >= 4, 'the session has the error clip and the streamed segments', replay)
+        visible = json.dumps(replay.events)
+        check(any(f'journey tick {i}' in visible for i in range(23, 28)),
+              'the visible profile page was still recorded near the end')
+        complete, total = wireframe_clip(replay.events)
         check(complete, 'the segments are wireframe recordings that play', f'{total:.1f}s of replay')
+        segments = replay.segments
         if segments is not None:
             journey = [s for i, s in segments.items() if i > 0]
             print(f'        stored segments: {list(segments)}')
@@ -702,11 +798,13 @@ def main():
         # ---- 4. a capture from the dashboard -------------------------------
         wait_phase('await_capture', 60)
         print('\n[4] a capture started from the dashboard, then cancelled')
-        status, capture = api.call('POST', '/api/sdk-config/captures', {
+        status, capture = api.create_config('captures', {
             'target': {'kind': 'instance', 'value': instance}, 'durationMinutes': 5,
             'lookbackSeconds': 60, 'replay': True, 'label': 'e2e'})
         check(status in (200, 201), 'capture created through the dashboard API', f'{status} {capture if status >= 300 else ""}')
-        capture_id = (capture or {}).get('id') if isinstance(capture, dict) else None
+        if status not in (200, 201):
+            sys.exit('capture creation failed')
+        capture_id = capture['id']
         created = time.time()
         time.sleep(20)
         names, spans, issues, sessions = snapshot(api, since, instance)
@@ -724,11 +822,11 @@ def main():
         mine = [c for c in ((listing or {}).get('data') or []) if c.get('id') == capture_id] if isinstance(listing, dict) else []
         check(bool(mine) and (mine[0].get('status') or '').lower() == 'collecting', 'the dashboard sees the capture collecting',
               mine[0].get('status') if mine else listing)
-        status, rec = api.call('GET', f"/api/sessions/{session_id}/recording?startedAt={urllib.parse.quote(sessions[0]['startedAt'])}")
-        videos_during = segment_count((rec or {}).get('events') or []) if isinstance(rec, dict) else 0
-        check(videos_during >= len(videos) + 2, 'replay streams during the capture', f'{len(videos)} -> {videos_during}')
+        during = SessionReplay(api, session, args.storage)
+        check(during.valid and during.count >= replay.count + 2, 'replay streams during the capture',
+              f'{replay} -> {during}')
 
-        status, _ = api.call('DELETE', f'/api/sdk-config/captures/{capture_id}')
+        status = api.remove_config(f'/api/sdk-config/captures/{capture_id}')
         check(status in (200, 204), 'capture cancelled', f'{status}')
         cancelled = time.time()
         wait_phase('capture_done', 120)
@@ -738,18 +836,17 @@ def main():
         stopped_at = remote_ticks[-1] if remote_ticks else -1
         print(f'        capture created at t+0, cancelled at t+{cancelled - created:.0f}s, last streamed tick {stopped_at}')
         check(0 < stopped_at < 55, 'streaming stopped after the cancel', f'last tick {stopped_at}')
-        status, rec = api.call('GET', f"/api/sessions/{session_id}/recording?startedAt={urllib.parse.quote(sessions[0]['startedAt'])}")
-        videos_after = segment_count((rec or {}).get('events') or []) if isinstance(rec, dict) else 0
+        after = SessionReplay(api, session, args.storage)
         time.sleep(12)
-        status, rec = api.call('GET', f"/api/sessions/{session_id}/recording?startedAt={urllib.parse.quote(sessions[0]['startedAt'])}")
-        videos_later = segment_count((rec or {}).get('events') or []) if isinstance(rec, dict) else 0
-        check(videos_later == videos_after, 'no more replay after the cancel', f'{videos_after} -> {videos_later}')
+        later = SessionReplay(api, session, args.storage)
+        check(later.unchanged_since(after), 'no more replay after the cancel', f'{after} -> {later}')
 
         # ---- 5. a rule built from the selector the server recorded ---------
         print('\n[5] a remote rule whose click step is the selector the server recorded')
         selector = pay.get('browser.css_selector') or 'ElevatedButton#pay'
-        status, body = api.call('POST', '/api/sdk-config/rules', {
-            'name': 'e2e remote click', 'enabled': True, 'conditions': {},
+        conditions = {'all': [{'key': 'service.instance.id', 'op': 'eq', 'value': instance}]}
+        status, body = api.create_config('rules', {
+            'name': 'e2e remote click', 'enabled': True, 'conditions': conditions,
             'settings': {'signals': {'custom': {'mode': 'stream', 'sampleRate': 1}},
                          'triggers': [{'id': 'e2e-remote-pay', 'name': 'Pay tapped',
                                        'steps': [{'match': {'event': {'type': 'click', 'value': selector}}}],
@@ -765,9 +862,11 @@ def main():
         check(len(names.get('e2e_paid', [])) == 1, 'the rule streamed app events', f"{len(names.get('e2e_paid', []))}")
         check(len(names.get('e2e_tick', [])) >= 3, 'tracked events stream without an error')
         check(len(issues) == 1, 'still one issue')
+        check(any(s['id'] == session_id and 'user.id' not in (s.get('attributes') or {}) for s in sessions),
+              'the same session no longer carries the signed-out user')
 
         # ---- 7. metrics and the default dashboard --------------------------
-        check_metrics(api, since, check)
+        check_metrics(api, since, check, android=bool(android))
 
         # ---- 6. killed in the background, restarted ------------------------
         print('\n[6] the buffer outlives a kill in the background')
@@ -788,6 +887,11 @@ def main():
         restored = [r for r in names.get('(console)', []) if r.get('body') == 'e2e before the kill']
         check(len(restored) == 1 and attrs(restored[0]).get('session.id') == saved,
               'its error brought up the log the killed run had buffered', f'{len(restored)}')
+        check(restored and attrs(restored[0]).get('user.id') == 'e2e-user',
+              "the buffered log keeps the previous user's identity")
+        check(any(attrs(r).get('user.id') == 'e2e-second-user' and
+                  'e2e after restart' in attrs(r).get('exception.message', '') for r in names.get('exception', [])),
+              'the new user is attached to the error after restart')
         taps = [attrs(r) for r in names.get('browser.user_action.click', []) if attrs(r).get('app.widget.id') == 'pay']
         check(len(taps) == 3, 'and the tap, with its selector', f'{len(taps)} pay taps')
         check(len(issues) == 2, 'the second error is its own issue', f'{len(issues)}')
@@ -806,6 +910,8 @@ def main():
                 break
             time.sleep(1)
         check(len(errors) == 1, 'the next launch delivers the error captured immediately before process exit')
+        check(errors and attrs(errors[0]).get('user.id') == 'e2e-user',
+              "the recovered error keeps the previous user's identity")
 
         stop()
 
@@ -828,9 +934,14 @@ def main():
                 collector.stop()
                 echo.stop()
     finally:
-        stop()
-        if android:
-            android.close()
+        try:
+            stop()
+            if android:
+                android.close()
+        finally:
+            if data_home:
+                shutil.rmtree(data_home, ignore_errors=True)
+            api.cleanup(check)
 
     print(f'\napp output: {log_dir}')
     print(f"\n{'ALL CHECKS PASSED' if not check.failed else str(check.failed) + ' CHECK(S) FAILED'}")

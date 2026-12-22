@@ -18,8 +18,35 @@ With the SDK on, `fmBaseUrl` is the Traceway server, e.g. `https://cloud.tracewa
 `FM_SESSION_IDLE_MS`/`fmSessionIdleMs` sets the SDK's session inactivity timeout (15 minutes otherwise), and
 `FM_SESSIONS=0`/`fmSessions=0` starts the SDK with `sessions: false`.
 
+For live tests with a local project, set `FM_TOKEN` to that project's test token before running
+`fmh.py` or `android.py`. The default is `flutter-dev-token`. Both runners keep that default in
+`--capture` mode even when `FM_TOKEN` is set. Use a disposable project. Keep the original gateway
+ledger private, including copies made with `shared/gateway/ledger.mjs export`. Even `--no-bodies`
+keeps request headers. The Flutter harnesses strip authorization before writing run results.
+
+The remote-rule journey (`S7i`) needs a live gateway. Create the stream rule in
+`shared/session-rule.json` in the test project, target it to the run's `fm.run`, and launch
+with `--run-id` set to that value and `--scenario S7i --variant buffer`. Delete the test
+rule afterward. Both runners enable remote settings for this journey and check that
+the gateway accepted an OpAMP request and a recording. Capture mode cannot serve the rule.
+
 Tests: `flutter test` in `fieldmart_ui/` checks the tick generator against the shared reference ticks, the UI
 texts against `shared/labels.json`, and that every id of `shared/ids.json` is on its screen.
+
+Both runners check every applicable journey step and checkpoint against `shared/journey.json`.
+Steps can finish out of order. Missing or repeated markers invalidate the run even when the app
+reports success. Check `problems` in `run.json` and the markers in `app.log` before rerunning it.
+An invalid measured run makes the command exit with a nonzero status. Blocks and plans finish the
+remaining variants and keep all results. Linux blocks use the final attempt after the usual retry.
+
+**Process restarts during a journey.** In `S7b` the diagnostic reports an unhandled error and exits. In
+`S7e` the harness kills the app. Both runners wait until the scheduled relaunch, then start a new process
+with the same app data and pass the original start time in `FM_RESUME_TIME` or `fmResumeTime`.
+The driver continues from the relaunch step. The run is invalid if the app stays in the same process,
+restarts early, skips a step or repeats one. Check `journeyPids` in `run.json` and the times in `driver.log`.
+These two functional tests omit measurements that require a single process. Run
+`python3 -m unittest discover -s fieldtest/harness -p test_harness.py` from the repository root to
+check the launch and restart logic offline.
 
 The workflow is started by hand (`gh workflow run fieldtest.yml -f mode=build|smoke|plan -f targets=both|android|linux ...`)
 and uses no secrets. It has two jobs: `android-emulator` (an API 34 emulator, `ci-android.sh`) and `linux-xvfb` (the
@@ -36,7 +63,10 @@ launch, once the session has expired. The evidence runs show it with `--expire-a
 workflow's `relaunch` input, 45 s by default): the SDK variants start with a session inactivity timeout of S seconds,
 and S + 5 s after the journey's end (Home, 5 s, stopped) the harness launches the app once more, without the
 autopilot and with `fmSessions=0`, for 10 s, then Home, 5 s, stopped. That launch sends the killed session's
-`session.end` and `app.memory.peak` and reports no session of its own, so the run still has one session. Its output
-is `app-relaunch.log` in the run folder, its times are `relaunch` in `run.json`, and its requests are part of the
-run's ledger. S must be longer than the journey's longest pause between two inputs while the app runs (S6: 29 s
-from its last tap to the stop).
+`session.end` and `app.memory.peak` and reports no new session. The SDK still assigns a separate ID to any
+signals from this second launch. Its output is `app-relaunch.log` in the run folder, its times are `relaunch`
+in `run.json`, and its requests are part of the run's ledger. Both harnesses invalidate a run if this
+launch fails, never becomes ready, reuses the expired session ID, or misses the background step.
+Check the original session in Traceway to confirm delivery of `session.end`.
+S must be longer than the journey's longest
+pause between two inputs while the app runs (S6 has 29 s from its last tap to the stop).

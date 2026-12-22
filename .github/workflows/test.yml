@@ -41,6 +41,18 @@ jobs:
       - name: Test
         run: flutter test
 
+      - name: Test the example and benchmark helpers
+        working-directory: example
+        run: flutter test
+
+      - name: Test the benchmark reports
+        run: python3 .github/scripts/test_benchmarks.py
+
+      - name: Test the end-to-end runners offline
+        run: |
+          python3 -m unittest discover -s tool/e2e -p test_run.py
+          python3 -m unittest discover -s fieldtest/harness -p test_harness.py
+
       # What `dart pub publish` would upload stays the library, its docs
       # and the example: no tests, tooling or benchmark video.
       - name: Pub archive size

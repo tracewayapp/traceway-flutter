@@ -17,6 +17,7 @@ fieldtest/
 /tool/
 /publish.sh
 /example/integration_test/
+/example/test/benchmark_*_test.dart
 /example/assets/videos/*.mp4
 
 # Miscellaneous

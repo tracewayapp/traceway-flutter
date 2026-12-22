@@ -20,8 +20,8 @@ shared sampler in --tools, `fmh.py sample`, a port of it, samples the app.
 
 `--expire-and-relaunch S` starts the SDK variants with an inactivity timeout
 of S seconds and, after the standard ending, launches the app once more when
-that session has expired: without the autopilot and with no session of its
-own (FM_SESSIONS=0), so the SDK ends the killed session (session.end,
+that session has expired, without the autopilot or new session reports
+(FM_SESSIONS=0). The SDK ends the killed session (session.end,
 app.memory.peak) and the run keeps one session.
 """
 import argparse
@@ -31,6 +31,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -65,6 +66,11 @@ def bundle(app):
 
 def data_dir(app):
     return os.path.expanduser(f"~/.local/share/{app['id']}")
+
+
+def fixtures_hash():
+    with open(os.path.join(FIELDTEST, 'shared', 'fixtures.lock.json')) as lock:
+        return 'sha256:' + json.load(lock)['hash']
 
 
 # ---- Xvfb ----------------------------------------------------------------------
@@ -162,11 +168,6 @@ def build(args):
         r = subprocess.run([HEAVY, FLUTTER, 'build', 'linux', '--release'], cwd=d)
         if r.returncode:
             raise SystemExit(r.returncode)
-    # `flutter build` may rewrite the repository's own analysis options.
-    for f in ('analysis_options.yaml', 'example/analysis_options.yaml'):
-        if subprocess.run(['git', '-C', REPO, 'diff', '--quiet', '--', f]).returncode:
-            subprocess.run(['git', '-C', REPO, 'checkout', '--', f])
-            print(f'reverted {f}')
 
 
 def proof_off(args):
@@ -286,6 +287,7 @@ class Run:
         self.markers = common.Markers()
         self.flags = ['capture-mode'] if args.capture else []
         self.relaunched = None
+        self.interruption = None
         self.problems = []
         self.cpu = {}
         self.threads = {}
@@ -317,9 +319,9 @@ class Run:
         journey_path = os.path.join(FIELDTEST, 'shared', 'journey.json')
         self.journey = common.load_journey(journey_path)
         self.journey_hash = common.sha256_file(journey_path)
-        lock = json.load(open(os.path.join(FIELDTEST, 'shared', 'fixtures.lock.json')))
-        self.fixtures_hash = f"sha256:{lock.get('hash')}"
-        self.scenario_id, self.scenario = common.find_scenario(self.journey, self.args.scenario)
+        self.fixtures_hash = fixtures_hash()
+        self.scenario_id, self.scenario = common.find_scenario(self.journey, self.args.scenario, capture=self.args.capture)
+        self.restart_at = common.relaunch_ms(self.scenario)
         exe = bundle(self.app)
         if not os.path.exists(exe):
             raise SystemExit(f'no build at {exe}: run `fmh.py build`')
@@ -351,7 +353,7 @@ class Run:
             'FM_SCENARIO': self.args.scenario,
             'FM_BASE_URL': self.args.gateway,
             'FM_FIXTURES': self.args.gateway + '/fx',
-            'FM_TOKEN': 'flutter-dev-token',
+            'FM_TOKEN': common.sdk_token(self.args.capture),
             'FM_EVIDENCE': '1' if self.evidence else '0',
             'FM_AUTOPILOT': '1',
             'FM_TARGET': self.args.target,
@@ -359,8 +361,12 @@ class Run:
         })
         if self.args.fps:
             e['FM_FPS'] = str(self.args.fps)
+        if self.scenario.get('launchSettings', {}).get('fmRemote') == '1':
+            e['FM_REMOTE'] = '1'
         if self.relaunches():
             e['FM_SESSION_IDLE_MS'] = str(self.args.expire_and_relaunch * 1000)
+        if self.restart_at is not None:
+            e['FM_CRASH_EXIT'] = '1'
         return e
 
     # -- the launch after the kill
@@ -369,7 +375,7 @@ class Run:
 
     def relaunch(self):
         """Once the killed session has expired: the app again, without the autopilot, with
-        no session of its own and its probe file elsewhere; 10 s, then the standard ending.
+        no new session reports and its probe file elsewhere; 10 s, then the standard ending.
         The SDK ends the stored session at this start."""
         idle = self.args.expire_and_relaunch
         wait = (self.markers.done + (idle + 5) * 1000 - now_ms()) / 1000
@@ -397,7 +403,7 @@ class Run:
         ended = now_ms()
         self.relaunched = {'inactivityS': idle, 'startEpochMs': started, 'endEpochMs': ended,
                            'exitCode': p.returncode,
-                           'what': 'launched again after the session expired: no autopilot, no session of its own '
+                           'what': 'launched again after the session expired: no autopilot, no new session reports '
                                    '(FM_SESSIONS=0); 10 s, Home (SIGUSR1), 5 s, SIGTERM'}
         self.log(f'relaunch done ({(ended - started) / 1000:.1f} s, exit {p.returncode})')
 
@@ -452,7 +458,7 @@ class Run:
 
     # -- the app's output
     def reader(self):
-        out = open(os.path.join(self.dir, 'app.log'), 'w')
+        out = open(os.path.join(self.dir, 'app.log'), 'a')
         for raw in self.proc.stdout:
             line = raw.decode('utf-8', 'replace').rstrip('\n')
             at = now_ms()
@@ -465,7 +471,7 @@ class Run:
                     pass
                 continue
             kind, payload = self.markers.feed(line)
-            if kind == 'ready':
+            if kind == 'ready' and self.restart_at is None:
                 self._on_ready()
             elif kind == 'checkpoint' and self.evidence:
                 self._grab(*payload)
@@ -514,6 +520,11 @@ class Run:
             if parts[0] == 'fault':
                 self.gateway.fault(parts[1], int(parts[2]))
                 self.log(f'fault {parts[1]} {parts[2]} s')
+            elif parts[0] in ('kill', 'crash') and self.restart_at is not None and not self.interruption:
+                self.interruption = parts[0]
+                if self.interruption == 'kill':
+                    self.proc.kill()
+                # The crash action exits on its own after the diagnostic.
             else:
                 self.log(f'request {" ".join(parts)} is not handled on Linux')
         except Exception as e:  # noqa: BLE001
@@ -532,6 +543,20 @@ class Run:
         if self.proc.poll() is None:
             self.proc.send_signal(signal.SIGTERM)
 
+    def run_process(self, env, limit):
+        self.proc = subprocess.Popen(['taskset', '-c', '0,1', bundle(self.app)], env=env,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.proc_pid = self.proc.pid
+        t = threading.Thread(target=self.reader, daemon=True)
+        t.start()
+        try:
+            self.proc.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            self.problems.append('did not finish in time; killed')
+            self.proc.kill()
+            self.proc.wait()
+        t.join(timeout=5)
+
     # -- the whole run
     def execute(self):
         self.prepare()
@@ -544,19 +569,15 @@ class Run:
             time.sleep(0.2)
         self.log(f'launch {self.variant} ({self.app["exe"]}) scenario {self.scenario_id}')
         self.spawn_ms = now_ms()
-        self.proc = subprocess.Popen(['taskset', '-c', '0,1', bundle(self.app)], env=self.env(),
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.proc_pid = self.proc.pid
-        t = threading.Thread(target=self.reader, daemon=True)
-        t.start()
         limit = self.scenario.get('durationMs', 0) / 1000 + 90
-        try:
-            self.proc.wait(timeout=limit)
-        except subprocess.TimeoutExpired:
-            self.problems.append('did not finish in time; killed')
-            self.proc.kill()
-            self.proc.wait()
-        t.join(timeout=5)
+        self.run_process(self.env(), limit)
+        if self.interruption and self.markers.ready and not self.markers.done:
+            expected = -signal.SIGKILL if self.interruption == 'kill' else 1
+            if self.proc.returncode == expected:
+                due = self.markers.ready + self.restart_at
+                self.log(f'{self.interruption} exit={expected}, resuming the journey at {self.restart_at} ms')
+                time.sleep(max(0, due - now_ms()) / 1000)
+                self.run_process(dict(self.env(), FM_RESUME_TIME=str(self.markers.ready)), limit)
         if self.sampler:
             self.sampler.send_signal(signal.SIGINT)
             try:
@@ -569,6 +590,28 @@ class Run:
         if self.relaunches() and self.markers.done:
             self.relaunch()
         return self.collect()
+
+    def export_ledger(self):
+        # The shared exporter writes its files one at a time. Give it only
+        # sanitized inputs so interrupted exports cannot expose the token.
+        with tempfile.TemporaryDirectory(prefix='fm-ledger-') as staged:
+            for suffix in ('.jsonl', '.forward.jsonl', '.fx.jsonl'):
+                source = os.path.join(self.ledger_dir, self.id + suffix)
+                if not os.path.exists(source):
+                    continue
+                rows = common.read_jsonl(source)
+                for row in rows:
+                    if suffix != '.fx.jsonl' and row.get('body'):
+                        # The exporter resolves evidence paths relative to its input.
+                        row['body'] = os.path.relpath(os.path.join(self.ledger_dir, row['body']), staged)
+                common.report_ledger(os.path.join(staged, 'report' + suffix), rows)
+            export = ['export', '--ledger', staged, '--run', 'report', '--to', self.dir]
+            result = self.node(os.path.join(self.tools, 'gateway', 'ledger.mjs'), *export,
+                               *([] if self.evidence else ['--no-bodies']))
+            if result.returncode:
+                self.problems.append(f'ledger export: {result.stderr.strip()[:300]}')
+            path = os.path.join(self.dir, 'ledger.jsonl')
+            return common.read_jsonl(path) if os.path.exists(path) else []
 
     def collect(self):
         m = self.markers
@@ -584,12 +627,7 @@ class Run:
             quiet = json.loads(self.gateway._req('GET', f'/ctl/quiet?run={self.id}&ms=5000&timeout=90000', timeout=100))
         except Exception as e:  # noqa: BLE001
             quiet = {'error': str(e)}
-        export = ['export', '--ledger', self.ledger_dir, '--run', self.id, '--to', self.dir]
-        r = self.node(os.path.join(self.tools, 'gateway', 'ledger.mjs'), *export, *([] if self.evidence else ['--no-bodies']))
-        if r.returncode:
-            self.problems.append(f'ledger export: {r.stderr.strip()[:300]}')
-        ledger_path = os.path.join(self.dir, 'ledger.jsonl')
-        ledger = [json.loads(x) for x in open(ledger_path)] if os.path.exists(ledger_path) else []
+        ledger = self.export_ledger()
         requests = [x for x in ledger if x.get('path')]
         steps = self.scenario.get('steps', [])
         write_json(os.path.join(self.dir, 'checkpoints.json'),
@@ -615,6 +653,10 @@ class Run:
             self.flags.append('late')
         if end is None:
             self.problems.append('the journey did not finish (no FM_DONE)')
+        for problem in (m.journey_problem(self.scenario, common.PLATFORM_LINUX), common.remote_problem(self.scenario, ledger),
+                        common.expiry_problem(self.dir, self.relaunched, self.id, m.session)):
+            if problem:
+                self.problems.append(problem)
         if failed:
             self.problems.append(f'{len(failed)} step(s) failed: ' + '; '.join(f"{s.get('i')} {s.get('do')} {s.get('id') or s.get('name') or ''}: {s.get('error')}" for s in failed[:5]))
         if end is not None and rc not in (-signal.SIGTERM, 0):
@@ -626,7 +668,7 @@ class Run:
         noise = common.host_noise(samples)
         if noise is not None and noise > common.NOISY_PCT:
             self.flags.append('noisy')
-        valid = end is not None and worst <= common.LATE_LIMIT_MS and not failed and 'crashed' not in self.flags
+        valid = not self.problems and worst <= common.LATE_LIMIT_MS and 'crashed' not in self.flags
         if not valid:
             self.flags.append('invalid')
         if getattr(self.args, 'warmup', False):
@@ -698,6 +740,7 @@ class Run:
             'noise': {'otherPct': noise, 'over25': noise is not None and noise > 25, 'thresholdPct': common.NOISY_PCT},
             'benchrun': os.environ.get('BENCHRUN_STATE'),
             'exitCode': rc,
+            **({'journeyPids': m.pids} if self.restart_at is not None else {}),
             **({'relaunch': self.relaunched} if self.relaunched else {}),
         }
         write_json(os.path.join(self.dir, 'run.json'), run)
@@ -725,14 +768,15 @@ class Run:
 
 
 def run_cmd(args):
-    r = Run(args, args.variant, args.block, args.order)
-    r.execute()
+    run = Run(args, args.variant, args.block, args.order).execute()
+    return 0 if run['valid'] else 1
 
 
 def block_cmd(args):
     variants = args.variants.split(',')
     order = common.shuffled(variants, args.seed, args.block, args.scenario)
     print(f'block {args.block} of {args.scenario}: {order}', flush=True)
+    status = 0
     for i, v in enumerate(order):
         args.run_id = None
         args.retry = False
@@ -742,9 +786,12 @@ def block_cmd(args):
         if not args.warmup and ('noisy' in run['flags'] or not run['valid']):
             args.run_id = None
             args.retry = True
-            Run(args, v, args.block, i).execute()
+            run = Run(args, v, args.block, i).execute()
             args.retry = False
             time.sleep(args.gap)
+        if not args.warmup and not run['valid']:
+            status = 1
+    return status
 
 
 # ---- startup (03-MEASUREMENT.md §4) ---------------------------------------------------
@@ -757,6 +804,7 @@ def startup_cmd(args):
     order = common.shuffled(variants, args.seed, args.block, scenario)
     print(f'startup repetition {args.block} ({scenario}): {order}', flush=True)
     gw = common.Gateway(args.gateway)
+    status = 0
     for i, v in enumerate(order):
         app = app_for(v)
         rid = common.run_id(PLATFORM.split('@')[0], scenario, v, args.block)
@@ -772,7 +820,7 @@ def startup_cmd(args):
         time.sleep(3)
         env = {k: val for k, val in os.environ.items() if k not in ('WAYLAND_DISPLAY', 'WAYLAND_SOCKET')}
         env.update({'GDK_BACKEND': 'x11', 'DISPLAY': args.display, 'FM_RUN': rid, 'FM_VARIANT': v, 'FM_SCENARIO': scenario,
-                    'FM_BASE_URL': args.gateway, 'FM_FIXTURES': args.gateway + '/fx', 'FM_TOKEN': 'flutter-dev-token',
+                    'FM_BASE_URL': args.gateway, 'FM_FIXTURES': args.gateway + '/fx', 'FM_TOKEN': common.sdk_token(args.capture),
                     'FM_EVIDENCE': '0', 'FM_AUTOPILOT': '0', 'FM_TARGET': args.target,
                     'FM_CAMPAIGN': os.path.basename(os.path.normpath(args.results))})
         spawn = now_ms()
@@ -801,6 +849,8 @@ def startup_cmd(args):
         t.join(timeout=3)
         log.close()
         ok = markers.ready is not None and markers.fully is not None
+        if not ok:
+            status = 1
         metrics = {}
         if markers.ready:
             metrics['M-ST-1'] = markers.ready - spawn
@@ -818,12 +868,13 @@ def startup_cmd(args):
             'metrics': metrics, 'units': 'see 03-MEASUREMENT.md §2', 'spawnEpochMs': spawn,
             'build': {**common.git_state(REPO), 'appBuildId': app['exe'], 'binarySha256': common.sha256_file(bundle(app))},
             'journeyHash': common.sha256_file(os.path.join(FIELDTEST, 'shared', 'journey.json')),
-            'fixturesHash': 'sha256:' + json.load(open(os.path.join(FIELDTEST, 'shared', 'fixtures.lock.json'))).get('hash', ''),
+            'fixturesHash': fixtures_hash(),
             'procedure': '03-MEASUREMENT.md §4: cold process, 3 s, launch, FM_READY / FM_FULLY, 5 s, SIGTERM; '
                          + ('SDK state kept from the previous launch' if args.keep_state else 'SDK state cleared'),
             'benchrun': os.environ.get('BENCHRUN_STATE'),
         })
         print(f'[{rid}] M-ST-1 {metrics.get("M-ST-1")} ms, M-ST-2 {metrics.get("M-ST-2")} ms{"" if ok else " INVALID"}', flush=True)
+    return status
 
 
 # ---- the whole tier -----------------------------------------------------------------------
@@ -850,6 +901,7 @@ def plan_cmd(args):
     if args.soak:
         steps.append([*base, 'block', *common_args, '--scenario', 'S8', '--variants', args.soak, '--block', '1'])
     print(f'plan: {len(steps)} blocks', flush=True)
+    status = 0
     for i, cmd in enumerate(steps):
         if i < args.skip:
             continue
@@ -859,19 +911,25 @@ def plan_cmd(args):
         print(f'== {i + 1}/{len(steps)} {time.strftime("%H:%M:%S")} {" ".join(cmd[3:])}', flush=True)
         r = subprocess.run([benchrun, *cmd])
         print(f'== {i + 1}/{len(steps)} exit {r.returncode} {time.strftime("%H:%M:%S")}', flush=True)
+        if r.returncode:
+            status = 1
         runs = []
         root = os.path.join(args.results, PLATFORM, 'runs')
+        if not os.path.isdir(root):
+            continue
         for d in os.listdir(root):
             f = os.path.join(root, d, 'run.json')
             if os.path.exists(f):
-                runs.append(json.load(open(f)))
+                with open(f) as report:
+                    runs.append(json.load(report))
         measured = [x for x in runs if 'warmup' not in x['flags']]
         noisy = [x for x in measured if 'noisy' in x['flags']]
         print(f'   runs so far {len(runs)}, measured {len(measured)}, noisy {len(noisy)}', flush=True)
         if len(measured) >= 10 and len(noisy) > 0.5 * len(measured):
             print('STOP: most runs are noisy', flush=True)
-            return
+            return 1
     print('PLAN DONE', flush=True)
+    return status
 
 
 # ---- sampler ------------------------------------------------------------------------------
@@ -1020,9 +1078,9 @@ def main():
             r.add_argument('--yield-s', type=float, default=20, help='pause before each block')
 
     args = ap.parse_args()
-    {'xvfb': xvfb, 'gateway': gateway, 'build': build, 'proof-off': proof_off, 'run': run_cmd,
-     'block': block_cmd, 'startup': startup_cmd, 'plan': plan_cmd, 'sample': sample_cmd}[args.cmd](args)
+    return {'xvfb': xvfb, 'gateway': gateway, 'build': build, 'proof-off': proof_off, 'run': run_cmd,
+            'block': block_cmd, 'startup': startup_cmd, 'plan': plan_cmd, 'sample': sample_cmd}[args.cmd](args)
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

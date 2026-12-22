@@ -37,7 +37,7 @@ On Hyprland the app's window is floated and sized like a phone (--size,
 400x680 by default, which fits a 800 px high screen with bars).
 """
 import argparse, gzip, html, http.server, json, os, platform, shutil, struct, subprocess, sys
-import threading, time, urllib.error, urllib.request, zlib
+import tempfile, threading, time, urllib.error, urllib.request, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
@@ -376,6 +376,23 @@ def run_app(app, env, out, size, timeout_s):
 
 # ---- checks -------------------------------------------------------------------------
 
+def prepare_output(out):
+    # --out may already contain an app project. Clear only pictures
+    # identified by the last run, never the contents of a whole directory.
+    previous = os.path.join(out, 'run.json')
+    names = set()
+    if os.path.isfile(previous):
+        with open(previous) as f:
+            names = {cp['name'] for cp in json.load(f).get('checkpoints', [])}
+    for sub in ('app', 'replay', 'delta', 'diff', 'baseline', 'dashboard'):
+        path = os.path.join(out, sub)
+        os.makedirs(path, exist_ok=True)
+        for name in names | ({'session-page'} if names and sub == 'dashboard' else set()):
+            png = os.path.join(path, f'{name}.png')
+            if os.path.basename(name) == name and os.path.isfile(png):
+                os.remove(png)
+
+
 def check_recording(check, events, run, subset=False):
     cps = run['checkpoints']
     size = len(json.dumps(events))
@@ -397,7 +414,10 @@ def check_recording(check, events, run, subset=False):
     least = 0 if subset else 4
     check(kinds.get('3.0', 0) > least * 2, 'the screen changes are mutations', f"{kinds.get('3.0', 0)} mutations")
     check(kinds.get('3.2', 0) > least, 'touches are recorded', f"{kinds.get('3.2', 0)} touch interactions")
-    check(kinds.get('3.6', 0) > least, 'drags are recorded as touch moves', f"{kinds.get('3.6', 0)} moves")
+    # A selected scenario can be reached with just a tap. Only skip the
+    # move check when the driver confirms it never moved a finger.
+    if not subset or not cps or cps[-1].get('sentTouchMove', True):
+        check(kinds.get('3.6', 0) > least, 'drags are recorded as touch moves', f"{kinds.get('3.6', 0)} moves")
     return {'events': len(events), 'bytes': size, 'kinds': kinds}
 
 
@@ -435,13 +455,28 @@ def check_checkpoints(check, events, run):
 
 
 def scenario_bytes(events, run):
-    """What each scenario recorded, from its start to the next one's."""
+    """Charge mutations where they happened and timed snapshots by elapsed time."""
     starts = sorted(run['scenarios'], key=lambda s: s['at'])
+    if not starts:
+        return {}
+    first = min(starts[0]['at'], events[0]['timestamp']) if events else starts[0]['at']
+    last = max(starts[-1]['at'], events[-1]['timestamp']) + 1 if events else starts[-1]['at'] + 1
+    # Each timed segment repeats the metadata and the whole screen. A
+    # boundary just before or after a transition should not change which
+    # scene pays for an entire snapshot. Each event also costs two bytes
+    # for the JSON list separator (the brackets for the first event).
+    overhead = sum(len(json.dumps(e)) + 2 for e in events if e['type'] in (2, 4))
+
+    def share(until):
+        return overhead * (until - first) // (last - first)
+
     out = {}
     for i, s in enumerate(starts):
-        end = starts[i + 1]['at'] if i + 1 < len(starts) else float('inf')
-        chosen = [e for e in events if s['at'] <= e['timestamp'] < end]
-        out[s['id']] = {'bytes': len(json.dumps(chosen)), 'events': len(chosen),
+        start = s['at'] if i else first
+        end = starts[i + 1]['at'] if i + 1 < len(starts) else last
+        chosen = [e for e in events if start <= e['timestamp'] < end]
+        content = sum(len(json.dumps(e)) + 2 for e in chosen if e['type'] not in (2, 4))
+        out[s['id']] = {'bytes': content + share(end) - share(start), 'events': len(chosen),
                         'mutations': sum(1 for e in chosen if e['type'] == 3 and e['data'].get('source') == 0)}
     return out
 
@@ -449,11 +484,16 @@ def scenario_bytes(events, run):
 def evaluate_visual(check, visual, baseline, args, run):
     """Fidelity against the baseline's and the floors; changes against the
     baseline rendering."""
-    cps = {cp['name']: cp for cp in run['checkpoints']}
     known = baseline.get('checkpoints', {})
     floors = {'ssim': 0.55, 'edges': 0.35, 'color': 0.6}
     verdicts = {}
-    for name, v in visual['checkpoints'].items():
+    for cp in run['checkpoints']:
+        name = cp['name']
+        v = visual['checkpoints'].get(name)
+        if v is None:
+            verdicts[name] = ['no replay rendering']
+            check(False, f'visual {name}', 'no replay rendering')
+            continue
         problems = []
         fid = v.get('fidelity') or {}
         base = (known.get(name) or {}).get('fidelity') or {}
@@ -464,15 +504,15 @@ def evaluate_visual(check, visual, baseline, args, run):
                 continue
             if value < floor:
                 problems.append(f'{metric} {value:.3f} below the floor {floor}')
-            if metric in base and value < base[metric] - args.tolerance:
+            if not args.update_baseline and metric in base and value < base[metric] - args.tolerance:
                 problems.append(f'{metric} {value:.3f} fell from {base[metric]:.3f}')
         golden = v.get('golden')
-        limit = cps.get(name, {}).get('maxChange') or args.max_change
-        if golden is None:
-            if not args.update_baseline and known:
+        limit = cp.get('maxChange', args.max_change)
+        if not args.update_baseline:
+            if golden is None and known:
                 problems.append('no baseline rendering')
-        elif golden['changed'] > limit:
-            problems.append(f'{golden["changed"] * 100:.2f}% of pixels changed from the baseline (limit {limit * 100:.2f}%)')
+            elif golden is not None and golden['changed'] > limit:
+                problems.append(f'{golden["changed"] * 100:.2f}% of pixels changed from the baseline (limit {limit * 100:.2f}%)')
         verdicts[name] = problems
         check(not problems, f'visual {name}', '; '.join(problems) if problems else
               f'ssim {fid.get("ssim", 0):.3f} edges {fid.get("edges", 0):.3f} color {fid.get("color", 0):.3f}'
@@ -484,11 +524,15 @@ def evaluate_visual(check, visual, baseline, args, run):
 
 
 def check_sizes(check, sizes, baseline, args):
-    # In a subset run the first scenario also holds the recording's opening
-    # snapshot, which a whole run counts under its first scenario.
+    # A shorter tour has different segment boundaries and snapshot costs.
     if args.only:
         return
     known = baseline.get('scenarios', {})
+    if known and sizes.keys() == known.keys() and not args.update_baseline:
+        total = sum(row['bytes'] for row in sizes.values())
+        base = sum(row['bytes'] for row in known.values())
+        check(total <= base * 1.5 + 20000, 'the entire recording stays within the size budget',
+              f'{total // 1024} KB, baseline {base // 1024} KB')
     for sid, size in sizes.items():
         base = (known.get(sid) or {}).get('bytes')
         if base is None or args.update_baseline:
@@ -578,8 +622,7 @@ def main():
     ap.add_argument('--build', action='store_true', help='build the suite app first')
     ap.add_argument('--flutter', default=shutil.which('flutter') or os.path.expanduser('~/development/flutter/bin/flutter'))
     ap.add_argument('--app', default=os.path.join(EXAMPLE, 'build', 'linux', 'x64', 'debug', 'bundle', 'traceway_example'))
-    ap.add_argument('--state-dir', default='~/.local/share/com.example.traceway_example/traceway_v2',
-                    help="the app's SDK state, cleared before the run")
+    ap.add_argument('--state-dir', help='clear this SDK state directory instead of using an isolated desktop installation')
     ap.add_argument('--baseline', default=os.path.join(HERE, 'baseline'))
     ap.add_argument('--update-baseline', action='store_true', help='accept this run as the baseline')
     ap.add_argument('--tolerance', type=float, default=0.03, help='how far a fidelity metric may fall')
@@ -591,39 +634,43 @@ def main():
     args = ap.parse_args()
     if args.base and not (args.dsn and args.email and args.password):
         sys.exit('--base needs --dsn, --email and --password')
+    only = {s.strip() for s in args.only.split(',') if s.strip()}
+    if args.only and not only:
+        ap.error('--only needs at least one scenario id')
     width, height = (int(v) for v in args.size.split('x'))
     args.baseline_key = f'{platform.system().lower()}-{args.size}'
     baseline_dir = os.path.join(args.baseline, args.baseline_key)
 
     out = os.path.abspath(args.out)
-    for sub in ('app', 'replay', 'delta', 'diff', 'baseline', 'dashboard'):
-        path = os.path.join(out, sub)
-        if os.path.isdir(path):
-            for f in os.listdir(path):
-                os.remove(os.path.join(path, f))
-        os.makedirs(path, exist_ok=True)
     check = Check()
     if args.build:
         build_app(args.flutter)
     if not os.path.exists(args.app):
         sys.exit(f'no app at {args.app}: run with --build')
 
+    prepare_output(out)
     server = Server()
     api = Api(args.base, args.email, args.password, args.project) if args.base else None
     dsn = args.dsn if api else f'suite-token@{server.base}'
-    state = os.path.expanduser(args.state_dir)
-    if os.path.isdir(state):
-        shutil.rmtree(state)  # a fresh install: nothing to resume
+    if args.state_dir:
+        state = os.path.expanduser(args.state_dir)
+        if os.path.isdir(state):
+            shutil.rmtree(state)
     env = dict(os.environ, E2E_SHOTS=os.path.join(out, 'app'), E2E_IMAGE_URL=f'{server.base}/photo.png',
                TRACEWAY_DSN=dsn, E2E_SIZE=args.size)
     if args.only:
         env['E2E_ONLY'] = args.only
     print(f'Running the suite against {"Traceway at " + args.base if api else "a local collector"}', flush=True)
-    run = run_app([args.app], env, out, (width, height), args.timeout)
+    with tempfile.TemporaryDirectory(prefix='traceway-gallery-') as data_home:
+        if args.state_dir is None:
+            env['XDG_DATA_HOME'] = data_home
+        run = run_app([args.app], env, out, (width, height), args.timeout)
     check(run['exit'] == 0 and run['done'], 'the app finished its tour', f'exit {run["exit"]}')
     check(run['window'] == args.size, 'the window has the size of a phone', run['window'] or '')
     for sid, error in run['failed']:
         check(False, f'scenario {sid} ran', error)
+    for sid in sorted(only - {s['id'] for s in run['scenarios']}):
+        check(False, f'scenario {sid} ran', 'no such scenario in the tour')
     check(run['session'] is not None, 'the app reported its session', run['session'] or '')
     if not run['session'] or not run['checkpoints']:
         sys.exit(1)
@@ -673,31 +720,28 @@ def main():
     verdicts = evaluate_visual(check, visual, baseline, args, run)
     check_sizes(check, sizes, baseline, args)
 
-    if args.update_baseline:
-        if check.failures and not all(f.startswith('visual ') for f in check.failures):
-            print('  ...  not updating the baseline: the run failed checks other than visual ones', flush=True)
-        else:
-            os.makedirs(baseline_dir, exist_ok=True)
-            merged = dict(baseline.get('checkpoints', {})) if args.only else {}
-            only = set(args.only.split(',')) if args.only else None
-            scenario_of = {cp['name']: cp['scenario'] for cp in run['checkpoints']}
-            for name, v in visual['checkpoints'].items():
-                # A subset run re-baselines only its own scenarios' screens.
-                if only is not None and scenario_of.get(name) not in only:
-                    continue
-                shutil.copy(os.path.join(out, 'replay', f'{name}.png'), os.path.join(baseline_dir, f'{name}.png'))
-                merged[name] = {'fidelity': v.get('fidelity')}
-            # A subset run's sizes are not comparable (check_sizes): it keeps the baseline's.
-            scen = dict(baseline.get('scenarios', {}))
-            if not args.only:
-                scen = {sid: {'bytes': s['bytes']} for sid, s in sizes.items()}
-                for f in os.listdir(baseline_dir):
-                    if f.endswith('.png') and f[:-4] not in merged:
-                        os.remove(os.path.join(baseline_dir, f))
-            with open(os.path.join(baseline_dir, 'metrics.json'), 'w') as f:
-                json.dump({'checkpoints': merged, 'scenarios': scen}, f, indent=1, sort_keys=True)
-            print(f'  ...  baseline updated: {baseline_dir}', flush=True)
-            check.failures = [f for f in check.failures if not f.startswith('visual ')]
+    if args.update_baseline and check.failures:
+        print('  ...  skipping baseline update because checks failed', flush=True)
+    elif args.update_baseline:
+        os.makedirs(baseline_dir, exist_ok=True)
+        merged = dict(baseline.get('checkpoints', {})) if only else {}
+        for cp in run['checkpoints']:
+            # A subset run re-baselines only its own scenarios' screens.
+            if only and cp['scenario'] not in only:
+                continue
+            name = cp['name']
+            shutil.copy(os.path.join(out, 'replay', f'{name}.png'), os.path.join(baseline_dir, f'{name}.png'))
+            merged[name] = {'fidelity': visual['checkpoints'][name]['fidelity']}
+        # A subset run's sizes are not comparable (check_sizes): it keeps the baseline's.
+        scen = dict(baseline.get('scenarios', {}))
+        if not only:
+            scen = {sid: {'bytes': s['bytes']} for sid, s in sizes.items()}
+            for f in os.listdir(baseline_dir):
+                if f.endswith('.png') and f[:-4] not in merged:
+                    os.remove(os.path.join(baseline_dir, f))
+        with open(os.path.join(baseline_dir, 'metrics.json'), 'w') as f:
+            json.dump({'checkpoints': merged, 'scenarios': scen}, f, indent=1, sort_keys=True)
+        print(f'  ...  baseline updated: {baseline_dir}', flush=True)
 
     write_report(out, run, stats, sizes, text_results, visual, verdicts, baseline, check, args)
     print(f'\n{"FAILED" if check.failures else "PASSED"}: {len(check.failures)} failed check(s); '

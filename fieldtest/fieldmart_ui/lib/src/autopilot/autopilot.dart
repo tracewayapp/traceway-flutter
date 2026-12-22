@@ -101,7 +101,12 @@ class Autopilot {
         })}');
 
     final running = <Future<void>>[];
-    for (final step in steps) {
+    // Keep the original indices and deadlines so the driver sees the whole
+    // journey, including time spent waiting for the new app to start.
+    final remaining = settings.resumeT0Ms == null
+        ? steps
+        : steps.skipWhile((step) => step.action != 'relaunch');
+    for (final step in remaining) {
       final wait = step.t - _now;
       if (wait > 0) await Future<void>.delayed(Duration(milliseconds: wait));
       final startMs = _now;
@@ -144,6 +149,12 @@ class Autopilot {
       if (error != null) 'error': error,
       ...extra,
     }));
+    // Acknowledge the step before the harness can terminate this process.
+    if (error == null && step.action == 'kill') {
+      Markers.emit('FM_REQ kill $_epoch');
+    } else if (error == null && settings.crashExit && step.id == 'fm-diag-unhandled') {
+      Markers.emit('FM_REQ crash $_epoch');
+    }
   }
 
   void _action(Step step, String what, {String? id, required int at, int? end, Offset? point, Offset? to, Map<String, Object?> more = const {}}) {
@@ -220,9 +231,9 @@ class Autopilot {
       case 'fault':
         Markers.emit('FM_REQ fault ${step.mode} ${step.seconds} $_epoch');
       case 'kill':
-        Markers.emit('FM_REQ kill $_epoch');
+        return null;
       case 'relaunch':
-        Markers.emit('FM_REQ relaunch $_epoch');
+        if (settings.resumeT0Ms == null) throw StateError('the app was never restarted');
       default:
         throw UnsupportedError('step "${step.action}"');
     }

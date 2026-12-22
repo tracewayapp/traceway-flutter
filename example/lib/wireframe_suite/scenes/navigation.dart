@@ -33,9 +33,12 @@ final navigationScenarios = [
     page: () => const NavigationPage(),
     script: (d) async {
       final s = d.screen;
-      await d.checkpoint('navigation', shows: ['Mail', 'Inbox zero']);
+      // The collapsed rail shows icons only. Its hidden labels must stay
+      // out of replay until the rail opens.
+      await d.checkpoint('navigation',
+          shows: ['Inbox zero', 'Open details'], hides: ['Mail', 'Photos']);
       await d.tapKey(NavigationPage.extendKey);
-      await d.checkpoint('navigation-rail-extended', shows: ['Photos']);
+      await d.checkpoint('navigation-rail-extended', shows: ['Mail', 'Photos']);
       await d.tap('Photos');
       await d.checkpoint('navigation-photos', shows: ['12 photos']);
       await d.tapAt(const Offset(28, 28));

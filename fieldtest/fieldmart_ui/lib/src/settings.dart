@@ -24,6 +24,7 @@ class LaunchSettings {
     required this.journeyPath,
     required this.crashExit,
     required this.probeDir,
+    this.resumeT0Ms,
     this.sessionIdleMs,
     this.sessions = true,
   });
@@ -48,6 +49,9 @@ class LaunchSettings {
 
   /// `fm-diag-unhandled` ends the process with `exit(1)` after the error.
   final bool crashExit;
+
+  /// Original FM_READY time when continuing a journey in a second process.
+  final int? resumeT0Ms;
 
   /// Where the probe writes its file; the platform default when null.
   final String? probeDir;
@@ -76,6 +80,7 @@ class LaunchSettings {
     'fmCampaign': 'FM_CAMPAIGN',
     'fmJourney': 'FM_JOURNEY',
     'fmCrashExit': 'FM_CRASH_EXIT',
+    'fmResumeTime': 'FM_RESUME_TIME',
     'fmProbeDir': 'FM_PROBE_DIR',
     'fmSessionIdleMs': 'FM_SESSION_IDLE_MS',
     'fmSessions': 'FM_SESSIONS',
@@ -111,6 +116,7 @@ class LaunchSettings {
       campaign: get('fmCampaign') ?? 'manual',
       journeyPath: get('fmJourney'),
       crashExit: get('fmCrashExit') == '1',
+      resumeT0Ms: int.tryParse(get('fmResumeTime') ?? ''),
       probeDir: get('fmProbeDir'),
       sessionIdleMs: int.tryParse(get('fmSessionIdleMs') ?? ''),
       sessions: get('fmSessions') != '0',

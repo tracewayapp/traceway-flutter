@@ -9,7 +9,9 @@ import '../scope.dart';
 import '../telemetry.dart';
 
 class CheckoutScreen extends StatefulWidget {
-  const CheckoutScreen({super.key});
+  const CheckoutScreen({super.key, required this.onPlaced});
+
+  final VoidCallback onPlaced;
 
   @override
   State<CheckoutScreen> createState() => _CheckoutScreenState();
@@ -52,7 +54,6 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   @override
   void initState() {
     super.initState();
-    _promo.addListener(_onPromo);
     unawaited(_loadCountries());
   }
 
@@ -73,21 +74,21 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     super.dispose();
   }
 
-  String _lastPromoQuery = '';
-
-  void _onPromo() {
-    final q = _promo.text.trim();
-    if (q == _lastPromoQuery) return;
-    _lastPromoQuery = q;
+  // Only edits should start a search. Selecting an option also changes
+  // the controller's text, but must leave the suggestions closed.
+  void _onPromo(String text) {
+    final q = text.trim();
     _promoDebounce?.cancel();
+    _promoDebounce = null;
     if (q.isEmpty) {
       setState(() => _promos = const []);
       return;
     }
     _promoDebounce = Timer(const Duration(milliseconds: 250), () async {
+      final search = _promoDebounce;
       try {
         final promos = await Fieldmart.of(context).api.promos(q);
-        if (mounted && _promo.text.trim() == q) setState(() => _promos = promos.take(8).toList());
+        if (mounted && _promoDebounce == search) setState(() => _promos = promos.take(8).toList());
       } catch (_) {}
     });
   }
@@ -166,7 +167,10 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         'notes': _notes.text,
         'items': [for (final l in scope.cart.lines) {'id': l.productId, 'qty': l.quantity}],
       });
-      if (mounted) setState(() => _order = order);
+      if (!mounted) return;
+      scope.cart.reset();
+      setState(() => _order = order);
+      widget.onPlaced();
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     } finally {
@@ -266,7 +270,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           label: '${_tip.round()} %',
           onChanged: (v) => setState(() => _tip = v),
         ),
-        _field(_promo, 'fm-checkout-promo', L.promo, TextInputType.text),
+        // Leave the first two suggestions above the keyboard.
+        _field(_promo, 'fm-checkout-promo', L.promo, TextInputType.text, spaceBelow: 180, onChanged: _onPromo),
         for (var i = 0; i < _promos.length; i++)
           ListTile(
             key: ValueKey('fm-checkout-promo-option-$i'),
@@ -275,8 +280,9 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
             title: Text(_promos[i].code),
             subtitle: _promos[i].description.isEmpty ? null : Text(_promos[i].description),
             onTap: () {
+              _promoDebounce?.cancel();
+              _promoDebounce = null;
               _promo.text = _promos[i].code;
-              _lastPromoQuery = _promos[i].code;
               FocusScope.of(context).unfocus();
               setState(() => _promos = const []);
             },
@@ -341,7 +347,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
               icon: Icon(i <= _rating ? Icons.star : Icons.star_border, color: const Color(0xFFE0A100)),
             ),
         ]),
-        _field(_notes, 'fm-checkout-notes', L.notes, TextInputType.multiline, lines: 3),
+        // Keep the loyalty number and submit button in reach as notes grow.
+        _field(_notes, 'fm-checkout-notes', L.notes, TextInputType.multiline, lines: 3, spaceBelow: 120),
         Wrap(children: [
           const Text('${L.loyalty}: '),
           // The one element masked through the marker key, not the API.
@@ -385,12 +392,14 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       );
 
   Widget _field(TextEditingController c, String id, String? label, TextInputType type,
-          {int lines = 1, bool obscure = false}) =>
+          {int lines = 1, bool obscure = false, double spaceBelow = 20, ValueChanged<String>? onChanged}) =>
       Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: TextField(
           key: ValueKey(id),
           controller: c,
+          onChanged: onChanged,
+          scrollPadding: EdgeInsets.fromLTRB(20, 20, 20, spaceBelow),
           keyboardType: lines > 1 ? TextInputType.multiline : type,
           obscureText: obscure,
           minLines: lines > 1 ? lines : null,

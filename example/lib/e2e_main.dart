@@ -94,7 +94,12 @@ Future<void> main() async {
       version: 'e2e-1.0.0',
       serviceName: 'traceway-flutter-e2e',
       environment: 'e2e',
-      attributes: {'user.id': 'e2e-user'},
+      metricDimensions: {'e2e_slot': ?_launchSettings['E2E_METRIC_SLOT']},
+      attributes: {
+        'user.id': scenario == 'restart-b' || scenario == 'recover-error'
+            ? 'e2e-second-user'
+            : 'e2e-user',
+      },
       // A recording trigger defined in the app itself; remote rules come on
       // top of it.
       collection: {
@@ -153,6 +158,7 @@ Future<void> main() async {
 final _navigatorKey = GlobalKey<NavigatorState>();
 final _payTarget = GlobalKey();
 final _profileTarget = GlobalKey();
+final _journeyTick = ValueNotifier<int>(0);
 
 class E2eApp extends StatelessWidget {
   const E2eApp({super.key});
@@ -178,7 +184,14 @@ class _UserPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('User 42')),
+        // The home screen's animation is hidden here. A still page would
+        // correctly upload no more segments after its first one.
+        appBar: AppBar(
+          title: ValueListenableBuilder<int>(
+            valueListenable: _journeyTick,
+            builder: (_, tick, _) => Text('User 42 · journey tick $tick'),
+          ),
+        ),
         body: Center(
           child: KeyedSubtree(
             key: _profileTarget,
@@ -354,6 +367,7 @@ class _HomeState extends State<_Home> {
     _setPhase('journey_started');
     for (var i = 0; i < _journeyCaptureSeconds + 8; i++) {
       await _wait(1);
+      _journeyTick.value = i;
       debugPrint('e2e journey tick $i');
     }
     _navigatorKey.currentState!.pop();
@@ -401,6 +415,8 @@ class _HomeState extends State<_Home> {
     await _wait(1);
     Traceway.metric('e2e.checkout', 1234, {'plan': 'pro'});
     Traceway.count('e2e.cart_add', 3);
+    await client.flush(10000);
+    Traceway.removeAttribute('user.id');
     await client.flush(10000);
     _setPhase('done');
   }

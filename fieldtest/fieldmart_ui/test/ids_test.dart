@@ -80,7 +80,145 @@ class _Fake extends NoTelemetry {
       });
 }
 
+class _Metrics extends _Fake {
+  final observations = <(String, double, String?)>[];
+
+  @override
+  void metric(String name, double value, [Map<String, Object>? dimensions]) {
+    observations.add((name, value, dimensions?['currency'] as String?));
+  }
+}
+
 void main() {
+  test('checkout rejects a successful response without a valid order number', () async {
+    for (final body in ['{}', '{"order":null}', '{"order":" "}', '{"order":"FM-123"}']) {
+      final api = FieldmartApi(
+        fixtures: 'http://127.0.0.1/fx',
+        client: MockClient((_) async => http.Response(body, 200)),
+      );
+      await expectLater(api.checkout({}), throwsException, reason: body);
+    }
+  });
+
+  testWidgets('Diagnostics reports the dollar value of the initial cart', (tester) async {
+    tester.view.physicalSize = const Size(412, 892);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final telemetry = _Metrics();
+    await tester.pumpWidget(FieldmartApp(settings: LaunchSettings.read(const [], const {}), telemetry: telemetry));
+    for (final id in ['fm-nav-more', 'fm-more-diag', 'fm-diag-event']) {
+      await tester.pump(const Duration(seconds: 1));
+      final target = find.byKey(ValueKey(id)).last;
+      await tester.ensureVisible(target);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(target);
+      await tester.pump();
+    }
+    expect(telemetry.observations, [('fm.cart.value', 77.98, 'usd')]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('choosing a promo closes suggestions even after the search delay', (tester) async {
+    tester.view.physicalSize = const Size(412, 892);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(FieldmartApp(settings: LaunchSettings.read(const [], const {}), telemetry: const _Fake()));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.tap(find.byKey(const ValueKey('fm-nav-checkout')));
+    await tester.pump();
+    final input = find.byKey(const ValueKey('fm-checkout-promo'));
+    await tester.ensureVisible(input);
+    await tester.pump();
+    await tester.enterText(input, 'FIELD1');
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    final option = find.byKey(const ValueKey('fm-checkout-promo-option-0'));
+    await tester.tap(option);
+    await tester.pump();
+    expect(tester.widget<TextField>(input).controller!.text, 'FIELD10');
+    expect(option, findsNothing);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    expect(option, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  for (final size in [const Size(412, 892), const Size(390, 844)]) {
+    testWidgets('checkout shows the results and order button above the keyboard at $size', (tester) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      Future<void> waitForLayout() async {
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
+
+      Future<void> edit(String key, String value) async {
+        final field = find.byKey(ValueKey('fm-checkout-$key'));
+        // A visible field near the bottom can be covered as the keyboard opens.
+        await Scrollable.ensureVisible(tester.element(field), alignment: 1);
+        await tester.pump();
+        await tester.tap(field);
+        tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+        await waitForLayout();
+        await tester.enterText(field, value);
+        await waitForLayout();
+      }
+
+      await tester.pumpWidget(FieldmartApp(settings: LaunchSettings.read(const [], const {}), telemetry: const _Fake()));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(find.byKey(const ValueKey('fm-nav-checkout')));
+      await waitForLayout();
+      await edit('promo', 'FIELD1');
+      expect(find.text('FIELD10').hitTestable(), findsOneWidget);
+      expect(find.text('FIELD11').hitTestable(), findsOneWidget);
+      await tester.tap(find.text('FIELD10'));
+      tester.view.resetViewInsets();
+      await waitForLayout();
+      await edit('notes', 'Notes' * 100);
+      expect(find.text('How was checkout?').hitTestable(), findsOneWidget);
+      expect(find.text('Place order').hitTestable(), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    });
+  }
+
+  testWidgets('a draft survives a tab switch but the next order starts empty', (tester) async {
+    tester.view.physicalSize = const Size(412, 892);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    Future<void> tap(String id) async {
+      final target = find.byKey(ValueKey(id)).last;
+      await tester.ensureVisible(target);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(target);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    await tester.pumpWidget(FieldmartApp(settings: LaunchSettings.read(const [], const {}), telemetry: const _Fake()));
+    await tester.pump(const Duration(seconds: 1));
+    await tap('fm-nav-checkout');
+    final name = find.byKey(const ValueKey('fm-checkout-name'));
+    await tester.enterText(name, 'Saved draft');
+    await tap('fm-nav-home');
+    await tap('fm-nav-checkout');
+    expect(find.text('Saved draft'), findsOneWidget);
+    for (var order = 0; order < 2; order++) {
+      await tap('fm-checkout-place');
+      expect(find.byKey(const ValueKey('fm-checkout-success')), findsOneWidget);
+      await tap('fm-nav-home');
+      await tap('fm-nav-checkout');
+      expect(name, findsOneWidget);
+      expect(find.text('Saved draft'), findsNothing);
+    }
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
   testWidgets('every id of shared/ids.json is on its screen', (tester) async {
     tester.view.physicalSize = const Size(412, 892);
     tester.view.devicePixelRatio = 1;

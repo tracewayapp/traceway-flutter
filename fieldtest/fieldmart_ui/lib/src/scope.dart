@@ -54,7 +54,9 @@ class CartLine {
 }
 
 class CartState extends ChangeNotifier {
-  final List<CartLine> lines = [
+  final List<CartLine> lines = _initialLines();
+
+  static List<CartLine> _initialLines() => [
     // Checkout always has three lines to edit, whatever the journey added.
     CartLine(3, 'Trail bottle 750 ml', 1899, 1),
     CartLine(8, 'Field socks, 3 pairs', 1450, 2),
@@ -64,6 +66,13 @@ class CartState extends ChangeNotifier {
   int get count => lines.fold(0, (n, l) => n + l.quantity);
 
   int get totalCents => lines.fold(0, (n, l) => n + l.priceCents * l.quantity);
+
+  void reset() {
+    lines
+      ..clear()
+      ..addAll(_initialLines());
+    notifyListeners();
+  }
 
   void add(int productId, String title, int priceCents, int quantity) {
     final existing = lines.where((l) => l.productId == productId).firstOrNull;

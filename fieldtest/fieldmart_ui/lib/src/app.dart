@@ -58,7 +58,8 @@ class _FieldmartAppState extends State<FieldmartApp> {
   }
 
   void _ready() {
-    final t0 = Markers.mark('FM_READY');
+    final resume = widget.settings.resumeT0Ms;
+    final ready = Markers.mark(resume == null ? 'FM_READY' : 'FM_RESUMED');
     final binding = WidgetsBinding.instance;
     final view = binding.platformDispatcher.implicitView;
     Markers.emit('FM_INFO lifecycle=${binding.lifecycleState?.name} '
@@ -73,7 +74,7 @@ class _FieldmartAppState extends State<FieldmartApp> {
         settings: widget.settings,
         probe: _probe,
         navigator: _navigator,
-        t0EpochMs: t0,
+        t0EpochMs: resume ?? ready,
       );
       unawaited(_autopilot!.run());
     }
@@ -184,6 +185,7 @@ class Shell extends StatefulWidget {
 }
 
 class _ShellState extends State<Shell> {
+  static const _checkout = 3;
   final Set<int> _built = {0};
   late TabController2 _tabs;
   bool _listening = false;
@@ -232,7 +234,9 @@ class _ShellState extends State<Shell> {
         0 => const HomeScreen(),
         1 => const MarketsScreen(),
         2 => const FeedScreen(),
-        3 => const CheckoutScreen(),
+        // Keep drafts across tabs. A completed order stays visible until
+        // the user leaves, then dispose its form and payment fields.
+        _checkout => CheckoutScreen(onPlaced: () => setState(() => _built.remove(_checkout))),
         _ => _moreTab(),
       };
 
@@ -266,7 +270,7 @@ class _ShellState extends State<Shell> {
           index: index,
           children: [
             for (var i = 0; i < tabNames.length; i++)
-              _built.contains(i)
+              i == index || _built.contains(i)
                   ? TickerMode(enabled: i == index, child: _tab(i))
                   : const SizedBox.shrink(),
           ],

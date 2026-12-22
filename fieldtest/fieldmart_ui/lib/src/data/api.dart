@@ -158,7 +158,11 @@ class FieldmartApi {
       throw ApiException('POST checkout: ${response.statusCode}');
     }
     final body = jsonDecode(utf8.decode(response.bodyBytes));
-    return body is Map<String, Object?> ? '${body['order']}' : '$body';
+    final order = body is Map<String, Object?> ? body['order'] : null;
+    if (order is! String || !RegExp(r'^FM-[0-9]{6}$').hasMatch(order)) {
+      throw ApiException('The order could not be confirmed.');
+    }
+    return order;
   }
 
   Future<int> fail500() async {

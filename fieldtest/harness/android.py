@@ -11,8 +11,8 @@ with the gateway in capture mode next to it) and a phone on this machine.
 
 `--expire-and-relaunch S` (run, block, plan) starts the SDK variants with an
 inactivity timeout of S seconds and, after the standard ending, launches the
-app once more when that session has expired: without the autopilot and with
-no session of its own, so the SDK ends the killed session (session.end,
+app once more when that session has expired, without the autopilot or new
+session reports. The SDK ends the killed session (session.end,
 app.memory.peak) and the run keeps one session.
 
 The app is driven by its own autopilot; this script launches it with the
@@ -59,10 +59,31 @@ class Adb:
         return [self.adb, '-s', self.serial, *args]
 
     def run(self, *args, check=False, timeout=60):
-        r = subprocess.run(self.cmd(*args), capture_output=True, timeout=timeout)
-        if check and r.returncode:
+        try:
+            r = subprocess.run(self.cmd(*args), capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            # A launch command contains the live project's token in the intent extras.
+            if any('fmToken' in arg for arg in args):
+                error.cmd = 'adb shell am start'
+            raise
+        output = r.stdout.decode(errors='replace')
+        if len(args) == 2 and args[0] == 'shell' and args[1].startswith('am start '):
+            # Activity Manager can print a failure even when adb exits successfully.
+            # Both streams may echo intent extras. Only report known status codes.
+            reply = output + '\n' + r.stderr.decode(errors='replace')
+            failed = re.search(r'(?im)^\s*(Error:|Error type |Exception occurred)', reply)
+            timed_out = re.search(r'(?im)^\s*Status:\s*timeout\b', reply)
+            if r.returncode or failed or timed_out:
+                code = re.search(r'(?:unknown error code|Error type) (-?\d+)', reply)
+                detail = f'exit {r.returncode}' if r.returncode else 'activity rejected'
+                if code:
+                    detail = f'code {code[1]}'
+                elif timed_out:
+                    detail = 'timeout'
+                raise RuntimeError(f'adb shell am start failed ({detail})')
+        elif check and r.returncode:
             raise RuntimeError(f'adb {" ".join(args)}: {r.stderr.decode(errors="replace")}')
-        return r.stdout.decode(errors='replace')
+        return output
 
     def shell(self, command, timeout=60):
         return self.run('shell', command, timeout=timeout)
@@ -218,6 +239,8 @@ class Run:
         self.done_cpu = None
         self.tck = 100
         self.relaunched = None
+        self.restart_at = None
+        self.launch_error = None
 
     def log(self, msg):
         print(f'[{self.id}] {msg}', flush=True)
@@ -228,14 +251,18 @@ class Run:
         e = {
             'fmRun': self.id, 'fmVariant': self.variant, 'fmScenario': self.args.scenario,
             'fmBaseUrl': self.args.gateway, 'fmFixtures': self.args.gateway + '/fx',
-            'fmToken': 'flutter-dev-token', 'fmEvidence': '1' if self.evidence else '0',
+            'fmToken': common.sdk_token(self.args.capture), 'fmEvidence': '1' if self.evidence else '0',
             'fmAutopilot': '1', 'fmTarget': self.args.target,
             'fmCampaign': os.path.basename(os.path.normpath(self.args.results)),
         }
         if self.args.fps:
             e['fmFps'] = str(self.args.fps)
+        if self.scenario.get('launchSettings', {}).get('fmRemote') == '1':
+            e['fmRemote'] = '1'
         if self.relaunches():
             e['fmSessionIdleMs'] = str(self.args.expire_and_relaunch * 1000)
+        if self.restart_at is not None:
+            e['fmCrashExit'] = '1'
         e.update(more)
         # The command runs in the device's shell: a value with a space (the target)
         # must stay one word, or am stops reading extras there.
@@ -246,15 +273,10 @@ class Run:
 
     # -- logcat
     def logcat(self):
-        self.adb.run('logcat', '-c')
-        proc = subprocess.Popen(self.adb.cmd('logcat', '-v', 'epoch', '-s', 'FM:I', 'flutter:I', 'AndroidRuntime:E'),
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self._logcat = proc
         out = open(os.path.join(self.dir, 'app.log'), 'w')
-        rx = re.compile(r'^\s*(\d+\.\d+)\s+\d+\s+\d+\s+\w\s+(\S+)\s*:\s?(.*)$')
-        for raw in proc.stdout:
+        for raw in self._logcat.stdout:
             line = raw.decode('utf-8', 'replace').rstrip('\n')
-            m = rx.match(line)
+            m = common.LOGCAT_LINE.match(line)
             if not m:
                 continue
             at, tag, msg = m.group(1), m.group(2), m.group(3)
@@ -269,7 +291,8 @@ class Run:
                     pass
                 continue
             kind, payload = self.markers.feed(msg)
-            if kind == 'ready':
+            # Process CPU counters cannot be subtracted across restarts.
+            if kind == 'ready' and self.restart_at is None:
                 threading.Thread(target=self.sampler, daemon=True).start()
             elif kind == 'checkpoint' and self.evidence:
                 threading.Thread(target=self.screencap, args=payload, daemon=True).start()
@@ -350,15 +373,40 @@ class Run:
                     break
             n += 1
 
+    def start_activity(self, extras=None):
+        wait = '-W ' if extras is not None else ''
+        command = f'am start {wait}-n {self.pkg}/.MainActivity'
+        if extras:
+            command += ' ' + ' '.join(extras)
+        try:
+            return self.adb.shell(command)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            self.launch_error = str(error)
+            self.log(self.launch_error)
+            self.stop.set()
+            return ''
+
     def on_request(self, parts):
         what = parts[0]
         try:
             if what == 'background':
                 self.adb.shell('input keyevent 3')
             elif what == 'foreground':
-                self.adb.shell(f'am start -n {self.pkg}/.MainActivity')
+                self.start_activity()
             elif what == 'fault':
                 self.gateway.fault(parts[1], int(parts[2]))
+            elif what in ('kill', 'crash') and self.restart_at is not None and not self.markers.resumed:
+                # The diagnostic exits on its own. Only S7e calls for a forced stop.
+                if what == 'kill':
+                    self.adb.run('shell', 'am', 'force-stop', self.pkg, check=True)
+                due = self.markers.ready + self.restart_at
+                time.sleep(max(0, due - self.adb.epoch_ms()) / 1000)
+                if self.adb.shell(f'pidof {self.pkg}').strip():
+                    self.log(f'process still alive after {what}')
+                    return
+                self.log(f'{what} confirmed, resuming the journey at {self.restart_at} ms')
+                extras = self.extras(fmResumeTime=str(self.markers.ready))
+                self.start_activity(extras)
             else:
                 self.log(f'request {parts} not handled')
         except Exception as e:  # noqa: BLE001
@@ -369,7 +417,7 @@ class Run:
 
     def relaunch(self):
         """The launch after the kill, once the session has expired: no autopilot, no
-        session of its own (fmSessions=0), the probe file elsewhere; 10 s, then the
+        new session reports (fmSessions=0), the probe file elsewhere; 10 s, then the
         standard ending. The SDK ends the stored session at this start."""
         idle = self.args.expire_and_relaunch
         due = self.markers.done + (idle + 5) * 1000
@@ -381,7 +429,9 @@ class Run:
         started = self.adb.epoch_ms()
         extras = self.extras(fmAutopilot='0', fmSessions='0',
                              fmProbeDir=f'/sdcard/Android/data/{self.pkg}/files/fm-probe-relaunch')
-        self.adb.shell(f'am start -W -n {self.pkg}/.MainActivity ' + ' '.join(extras), timeout=60)
+        self.start_activity(extras)
+        if self.launch_error:
+            return
         time.sleep(10)
         self.adb.shell('input keyevent 3')
         time.sleep(5)
@@ -390,7 +440,7 @@ class Run:
         log = self.adb.run('logcat', '-d', '-v', 'epoch', '-s', 'FM:I', 'flutter:I', 'AndroidRuntime:E', timeout=60)
         open(os.path.join(self.dir, 'app-relaunch.log'), 'w').write(log)
         self.relaunched = {'inactivityS': idle, 'startEpochMs': started, 'endEpochMs': ended,
-                           'what': 'launched again after the session expired: no autopilot, no session of its own '
+                           'what': 'launched again after the session expired: no autopilot, no new session reports '
                                    '(fmSessions=0); 10 s, Home, 5 s, force-stop'}
         self.log(f'relaunch done ({(ended - started) / 1000:.1f} s)')
 
@@ -427,11 +477,16 @@ class Run:
         self.screen = self.device()
         jpath = os.path.join(FIELDTEST, 'fieldmart_ui', 'assets', 'journey.json')
         journey = common.load_journey(jpath)
-        scenario_id, scenario = common.find_scenario(journey, self.args.scenario)
+        scenario_id, self.scenario = common.find_scenario(journey, self.args.scenario, capture=self.args.capture)
+        self.restart_at = common.relaunch_ms(self.scenario)
         self.gateway.start_run(self.id)
         self.adb.shell(f'am force-stop {self.pkg}')
         if not self.args.keep_state:
             self.adb.shell(f'pm clear {self.pkg}')
+        # A refused launch can finish before the reader thread even runs.
+        self.adb.run('logcat', '-c')
+        self._logcat = subprocess.Popen(self.adb.cmd('logcat', '-v', 'epoch', '-s', 'FM:I', 'flutter:I', 'AndroidRuntime:E'),
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         reader = threading.Thread(target=self.logcat, daemon=True)
         reader.start()
         rec = None
@@ -440,9 +495,9 @@ class Run:
             rec.start()
             time.sleep(1.0)
         self.log(f'launch {self.variant} ({self.pkg}) scenario {scenario_id}')
-        start_out = self.adb.shell(f'am start -W -n {self.pkg}/.MainActivity ' + ' '.join(self.extras()), timeout=60)
+        start_out = self.start_activity(self.extras())
         total = re.search(r'TotalTime:\s*(\d+)', start_out)
-        deadline = time.time() + scenario.get('durationMs', 0) / 1000 + 120
+        deadline = time.time() + self.scenario.get('durationMs', 0) / 1000 + 120
         while not self.stop.is_set() and time.time() < deadline:
             time.sleep(0.5)
         if not self.stop.is_set():
@@ -461,9 +516,11 @@ class Run:
             write_screen_json(self.dir, self.records)
             if len(self.records) == 1:
                 shutil.copy(os.path.join(self.dir, self.records[0]['file']), os.path.join(self.dir, 'screen.mp4'))
-        if self.relaunches() and self.markers.done:
+        if not self.launch_error and self.relaunches() and self.markers.done:
             self.relaunch()
-        self.collect(scenario_id, scenario, int(total.group(1)) if total else None, jpath)
+        if self.launch_error:
+            self.adb.shell(f'am force-stop {self.pkg}')
+        return self.collect(scenario_id, self.scenario, int(total.group(1)) if total else None, jpath)
 
     def collect(self, scenario_id, scenario, start_total, jpath):
         m = self.markers
@@ -474,7 +531,7 @@ class Run:
         if os.path.exists(local):
             probe = json.load(open(local))
         ledger, quiet = self.gateway.wait_quiet(self.id)
-        write_jsonl(os.path.join(self.dir, 'ledger.jsonl'), ledger)
+        common.report_ledger(os.path.join(self.dir, 'ledger.jsonl'), ledger)
         try:
             write_json(os.path.join(self.dir, 'fxlog.json'), self.gateway.fxlog(self.id))
         except Exception as e:  # noqa: BLE001
@@ -497,15 +554,21 @@ class Run:
         if worst > common.LATE_LIMIT_MS:
             self.flags.append('late')
         problems = []
+        if self.launch_error:
+            problems.append(self.launch_error)
         if end is None:
             problems.append('the journey did not finish (no FM_DONE)')
+        for problem in (m.journey_problem(scenario, 'flutter-android'), common.remote_problem(scenario, ledger),
+                        common.expiry_problem(self.dir, self.relaunched, self.id, m.session)):
+            if problem:
+                problems.append(problem)
         if failed:
             problems.append(f'{len(failed)} step(s) failed: ' + '; '.join(
                 f"{s.get('i')} {s.get('do')} {s.get('id') or s.get('name') or ''}: {s.get('error')}" for s in failed[:5]))
         if 'timeout' in self.flags:
             self.flags.remove('timeout')
             problems.append('did not finish in time')
-        valid = end is not None and worst <= common.LATE_LIMIT_MS and not failed
+        valid = not problems and worst <= common.LATE_LIMIT_MS
         if not valid:
             self.flags.append('invalid')
         metrics = {}
@@ -539,32 +602,42 @@ class Run:
                        'summary': m.summary, 'errors': m.errors},
             'ledger': {'lines': len(ledger), 'quiet': quiet},
             'problems': problems,
+            **({'journeyPids': m.pids} if self.restart_at is not None else {}),
             **({'relaunch': self.relaunched} if self.relaunched else {}),
         }
         write_json(os.path.join(self.dir, 'run.json'), run)
         self.log(f'done: valid={valid} flags={self.flags} worstLate={worst} ms session={m.session}')
+        return run
 
 
 def run_cmd(args):
-    Run(args, args.variant, args.block, args.order).execute()
+    run = Run(args, args.variant, args.block, args.order).execute()
+    return 0 if run['valid'] else 1
 
 
 def block_cmd(args):
     order = common.shuffled(args.variants.split(','), args.seed, args.block, args.scenario)
     print(f'block {args.block} of {args.scenario}: {order}', flush=True)
+    status = 0
     for i, v in enumerate(order):
         args.run_id = None
-        Run(args, v, args.block, i).execute()
+        run = Run(args, v, args.block, i).execute()
+        if not run['valid']:
+            status = 1
         time.sleep(3)
+    return status
 
 
 def plan_cmd(args):
     """Every scenario in blocks: one warm-up block (thrown away), then the repetitions."""
+    status = 0
     for scenario in args.scenarios.split(','):
         args.scenario = scenario
         for block in range(0 if args.warmup else 1, args.repetitions + 1):
             args.block = block
-            block_cmd(args)
+            if block_cmd(args) and block != 0:
+                status = 1
+    return status
 
 
 def main():
@@ -606,9 +679,9 @@ def main():
             r.add_argument('--repetitions', type=int, default=5)
             r.add_argument('--warmup', action='store_true')
     args = ap.parse_args()
-    {'install': install, 'run': run_cmd, 'block': block_cmd, 'plan': plan_cmd, 'merge-screen': merge_screen,
-     'crop-to-app': crop_to_app}[args.cmd](args)
+    return {'install': install, 'run': run_cmd, 'block': block_cmd, 'plan': plan_cmd, 'merge-screen': merge_screen,
+            'crop-to-app': crop_to_app}[args.cmd](args)
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

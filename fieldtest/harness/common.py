@@ -5,17 +5,27 @@ import hashlib
 import json
 import os
 import random
+import re
+import signal
 import statistics
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 
 PLATFORM_LINUX = 'flutter-linux'
 # A local run is noisy when other processes averaged more than this share of
 # one core (03-MEASUREMENT.md says 25; this campaign's host, GATE1.md: 40).
 NOISY_PCT = 40
 LATE_LIMIT_MS = 1500
+
+
+def sdk_token(capture):
+    """Capture ledgers are shared as artifacts. Only live runs use a local project's token."""
+    if not capture and os.environ.get('FM_TOKEN'):
+        return os.environ['FM_TOKEN']
+    return 'flutter-dev-token'
 
 
 def now_ms():
@@ -109,23 +119,46 @@ def load_journey(path):
         return json.load(f)
 
 
-def find_scenario(journey, scenario):
+def find_scenario(journey, scenario, *, capture=False):
     s = journey.get('scenarios', {})
-    if scenario in s:
-        return scenario, s[scenario]
-    for k, v in s.items():
-        if k.startswith(scenario + '-'):
-            return k, v
-    raise SystemExit(f'no scenario {scenario} in the journey')
+    key = scenario if scenario in s else next((k for k in s if k.startswith(scenario + '-')), None)
+    if key is None:
+        raise SystemExit(f'no scenario {scenario} in the journey')
+    tiers = s[key].get('tiers', [])
+    if capture and 'live' in tiers and 'capture' not in tiers:
+        raise SystemExit(f'{key} requires a live Traceway server, remove --capture')
+    return key, s[key]
+
+
+def remote_problem(scenario, ledger):
+    """The rule journey starts in buffer mode. Only a live rule should start streaming."""
+    if scenario.get('launchSettings', {}).get('fmRemote') != '1':
+        return None
+    accepted = {line.get('path') for line in ledger if 200 <= line.get('status', 0) < 300}
+    if '/api/otel/v1/opamp' not in accepted:
+        return 'no successful OpAMP request for remote settings'
+    if '/api/recordings' not in accepted:
+        return 'no replay received for the remote stream rule'
+    return None
 
 
 # ---- markers -----------------------------------------------------------------
+
+LOGCAT_LINE = re.compile(r'^\s*(\d+\.\d+)\s+\d+\s+\d+\s+\w\s+(\S+)\s*:\s?(.*)$')
+
+
+def relaunch_ms(scenario):
+    """Only the functional crash and kill journeys span two processes."""
+    return next((s['t'] for s in scenario['steps'] if s['do'] == 'relaunch'), None)
+
 
 class Markers:
     """Collects what the app's marker lines say, in arrival order."""
 
     def __init__(self):
         self.ready = None
+        self.resumed = None
+        self.pids = []
         self.fully = None
         self.done = None
         self.session = None
@@ -141,6 +174,31 @@ class Markers:
         self.probe_path = None
         self.start = None
 
+    def journey_problem(self, scenario, platform):
+        """Check the evidence itself, even when the app reports success."""
+        due = relaunch_ms(scenario)
+        if due is not None:
+            if len(self.pids) != 2 or self.pids[0] == self.pids[1] or self.resumed is None:
+                return 'the journey did not resume in a new process'
+            if self.ready is None or self.resumed < self.ready + due:
+                return 'the app resumed before the planned relaunch'
+        if self.ready is None or not self.journey or self.journey.get('platform') != platform:
+            return f'missing FM_READY or FM_JOURNEY for {platform}'
+        # Steps can overlap and finish out of order. Require every applicable
+        # index and action once, and the checkpoint markers used by the report.
+        expected = [(i, s) for i, s in enumerate(scenario['steps'])
+                    if s.get('platforms') is None or platform in s['platforms']]
+        if Counter((s.get('i'), s.get('do')) for s in self.steps) != Counter((i, s['do']) for i, s in expected):
+            return f'missing, repeated or incorrect steps (received {len(self.steps)}, expected {len(expected)})'
+        checkpoints = Counter(s['name'] for _, s in expected if s['do'] == 'checkpoint')
+        if Counter(name for name, _ in self.checkpoints) != checkpoints:
+            return 'missing or repeated checkpoint markers'
+        if self.errors:
+            return f'driver error: {self.errors[0]}'
+        if not self.summary or self.summary.get('failures') != 0 or self.summary.get('late') is not False:
+            return 'missing or unsuccessful FM_SUMMARY'
+        return None
+
     def feed(self, line):
         """Returns (kind, payload) for lines the harness acts on."""
         head, _, rest = line.partition(' ')
@@ -148,10 +206,15 @@ class Markers:
             if head == 'FM_READY':
                 self.ready = int(rest.split()[-1])
                 return 'ready', self.ready
-            if head == 'FM_FULLY':
+            if head == 'FM_RESUMED':
+                self.resumed = int(rest.split()[-1])
+            elif head == 'FM_FULLY' and self.resumed is None:
                 self.fully = int(rest.split()[-1])
             elif head == 'FM_START':
                 self.start = rest
+                pid = re.search(r'\bpid=(\d+)\b', rest)
+                if pid:
+                    self.pids.append(int(pid.group(1)))
             elif head == 'FM_SCREEN':
                 name, at = rest.rsplit(' ', 1)
                 self.screens.append((name, int(at)))
@@ -186,6 +249,36 @@ class Markers:
         except (ValueError, KeyError, json.JSONDecodeError) as e:
             self.errors.append(f'unparsed {head}: {e}')
         return None, None
+
+
+def expiry_problem(folder, relaunch, run_id, session):
+    """FM_DONE belongs to the first journey. The separate expiry launch must also succeed."""
+    if relaunch is None:
+        return None
+    if relaunch.get('exitCode', 0) not in (0, -signal.SIGTERM):
+        return f"expiry launch failed (exit {relaunch['exitCode']})"
+    markers = Markers()
+    try:
+        with open(os.path.join(folder, 'app-relaunch.log'), errors='replace') as log:
+            for line in log:
+                # Android writes the same markers via logcat's FM tag.
+                match = LOGCAT_LINE.match(line)
+                if match:
+                    _, tag, line = match.groups()
+                    if tag != 'FM':
+                        continue
+                if line.startswith('FM_'):
+                    markers.feed(line.rstrip('\r\n'))
+    except OSError:
+        return 'no readable expiry launch log'
+    settings = (markers.start or '').split()
+    if f'run={run_id}' not in settings or 'autopilot=false' not in settings or markers.ready is None:
+        return 'expiry launch did not reach FM_READY with the requested settings'
+    if not markers.session or markers.session == session:
+        return 'expiry launch did not report a fresh session'
+    if markers.errors or not (markers.background or markers.probe_path):
+        return 'expiry launch did not complete its background step'
+    return None
 
 
 # ---- metrics -----------------------------------------------------------------
@@ -262,6 +355,23 @@ def write_jsonl(path, rows):
     with open(path, 'w') as f:
         for r in rows:
             f.write(json.dumps(r) + '\n')
+
+
+def read_jsonl(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def report_ledger(path, rows):
+    """Keep authorization only in the private gateway ledger used for forwarding."""
+    result = []
+    for row in rows:
+        if row.get('headers'):
+            headers = {k: v for k, v in row['headers'].items() if k.lower() != 'authorization'}
+            row = dict(row, headers=headers)
+        result.append(row)
+    write_jsonl(path, result)
+    return result
 
 
 def checkpoints_file(markers, scenario_id, steps, t0, screenshots=False):

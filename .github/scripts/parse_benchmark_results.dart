@@ -121,11 +121,18 @@ void main(List<String> args) {
       config = 'unknown';
     }
 
-    grouped
+    final metrics = grouped
         .putIfAbsent(platform, () => {})
         .putIfAbsent(workload, () => {})
         .putIfAbsent(config, () => {})
-        .putIfAbsent(deviceLabel, () => {})[metric] = value;
+        .putIfAbsent(deviceLabel, () => {});
+    // Payload sizes are per upload attempt. Other metrics already summarize
+    // the whole scenario.
+    if (metric == 'payload_gzip_bytes' || metric == 'payload_raw_bytes') {
+      metrics[metric] = (metrics[metric] ?? 0) + value;
+    } else {
+      metrics[metric] = value;
+    }
   }
 
   // Build the markdown report.
@@ -174,7 +181,9 @@ void main(List<String> args) {
     }
   }
 
-  // ── Raw data (collapsed) ─────────────────────────────────────────────
+  // A GitHub Actions step can post 1 MiB. The report artifact also includes
+  // the original JSONL files, so retain the tables if the raw data won't fit.
+  final tables = buf.toString();
   buf.writeln('<details><summary>Raw JSON data</summary>');
   buf.writeln();
   buf.writeln('```json');
@@ -186,7 +195,12 @@ void main(List<String> args) {
   buf.writeln('</details>');
 
   // Write output file.
-  File('benchmark_summary.md').writeAsStringSync(buf.toString());
+  final report = buf.toString();
+  File('benchmark_summary.md').writeAsStringSync(
+    utf8.encode(report).length <= 1024 * 1024
+        ? report
+        : '${tables}Raw JSONL measurements are in the results directory.\n',
+  );
   stdout.writeln(
       'Generated benchmark_summary.md with ${results.length} data points.');
 }
@@ -347,12 +361,15 @@ void _writePayloadSizeTable(
   Map<String, Map<String, Map<String, double>>> wlData,
   List<String> devices,
 ) {
-  // Only render if any config has payload data.
-  final hasData = wlData.values.any((cfgData) =>
-      cfgData.values.any((devData) => devData.containsKey('payload_raw_bytes')));
+  final hasData = wlData.values.any((cfgData) => cfgData.values.any((metrics) =>
+      metrics.containsKey('payload_raw_bytes') ||
+      metrics.containsKey('payload_gzip_bytes')));
   if (!hasData) return;
 
-  buf.writeln('**Payload Size**');
+  String size(double? bytes) =>
+      bytes == null ? '-' : '${(bytes / 1024).toStringAsFixed(1)} KiB';
+
+  buf.writeln('**Recording payload totals across upload attempts**');
   buf.writeln();
   buf.write('| Config |');
   for (final d in devices) { buf.write(' $d raw / gzip |'); }
@@ -369,13 +386,7 @@ void _writePayloadSizeTable(
     for (final d in devices) {
       final raw = cfgData[d]?['payload_raw_bytes'];
       final gz = cfgData[d]?['payload_gzip_bytes'];
-      if (raw == null) {
-        buf.write(' - |');
-      } else {
-        final rawKb = (raw / 1024).toStringAsFixed(1);
-        final gzKb = (gz! / 1024).toStringAsFixed(1);
-        buf.write(' ${rawKb}KB / ${gzKb}KB |');
-      }
+      buf.write(' ${size(raw)} / ${size(gz)} |');
     }
     buf.writeln();
   }

@@ -15,10 +15,13 @@ The suite app ([example/lib/wireframe_suite](../../../example/lib/wireframe_suit
 | Activity | a running animation recorded fewer mutations than the checkpoint asks for |
 | Fidelity | the replay looks less like the app than the baseline did (see below), or falls below a floor |
 | Changes | more than 0.2% of the replay's pixels differ from the baseline rendering |
-| Size | a scenario records more than 1.5× its baseline bytes (+20 KB) |
+| Size | a scenario or the whole tour records more than 1.5× its baseline bytes (+20 KB) |
 | Dashboard | (with `--dashboard`) the dashboard's own player does not load the session or seek to the checkpoints |
 
 ## Running it
+
+The desktop app runs with a temporary data directory. Supply `--state-dir`
+only to clear a specific SDK state directory before the run.
 
 ```sh
 # Self-contained: a local collector in run.py stands in for Traceway.
@@ -56,7 +59,15 @@ A metric may fall at most `--tolerance` (0.03) below its baseline value. Areas a
 
 ## The baseline
 
-`baseline/<platform>-<size>/` holds the accepted rendering of every checkpoint and its metrics. A run compares against it; `--update-baseline` accepts a run as the new baseline. With `--only`, only those checkpoints are updated, and scenario sizes are neither checked nor updated (the first scenario of a subset also holds the recording's opening snapshot). Review `report.html` before accepting a run.
+Each scenario pays for the mutations and input events it recorded. The
+recorder also writes a full snapshot and metadata on a timer. The size
+check splits those bytes across scenarios by duration, so crossing a
+segment boundary during a short scene does not charge it a whole snapshot.
+The whole-tour check counts every byte, including the opening snapshot.
+
+`baseline/<platform>-<size>/` holds the accepted rendering of every checkpoint and its metrics. Review `report.html` before accepting new renderings with `--update-baseline`. This allows changes from the previous rendering. The fidelity floors and other checks still apply. A failed check prevents the update.
+
+`--only` requires each named scenario to run. A partial tour updates only the selected screens and leaves the scenario sizes unchanged because the snapshot timing differs. A tap-only tour can finish without a recorded drag when the driver confirms it sent no touch moves. The full tour always checks for drags.
 
 Renderings depend on the fonts of the machine and the Chromium build. Generate the baseline where the suite runs, for example a CI image.
 

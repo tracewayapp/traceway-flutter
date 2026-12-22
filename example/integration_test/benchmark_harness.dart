@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/scheduler.dart';
+import 'package:http/http.dart' as http;
 
 /// Environment metadata injected via --dart-define at build time.
 const _device = String.fromEnvironment('BENCH_DEVICE', defaultValue: 'local');
@@ -27,17 +28,48 @@ class BenchmarkMetric {
   }) : timestamp = timestamp ?? DateTime.now();
 
   Map<String, dynamic> toJson() => {
-        'scenario': scenario,
-        'metric': metric,
-        'value': value,
-        'unit': unit,
-        'device': _device,
-        'api_level': _apiLevel,
-        'branch': _branch,
-        'commit': _commit,
-        'run_id': _runId,
-        'ts': timestamp.toUtc().toIso8601String(),
-      };
+    'scenario': scenario,
+    'metric': metric,
+    'value': value,
+    'unit': unit,
+    'device': _device,
+    'api_level': _apiLevel,
+    'branch': _branch,
+    'commit': _commit,
+    'run_id': _runId,
+    'ts': timestamp.toUtc().toIso8601String(),
+  };
+}
+
+/// Measure the compressed request once per upload attempt, including the
+/// final flush. Forward the original request so aborts and streaming work.
+class BenchmarkHttpClient extends http.BaseClient {
+  BenchmarkHttpClient(this._inner, this._scenario, this._record);
+
+  final http.Client _inner;
+  final String _scenario;
+  final void Function(BenchmarkMetric) _record;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    final size = request.contentLength;
+    if (size != null &&
+        request.url.path.endsWith('/api/recordings') &&
+        request.headers['content-encoding'] == 'gzip') {
+      _record(
+        BenchmarkMetric(
+          scenario: _scenario,
+          metric: 'payload_gzip_bytes',
+          value: size.toDouble(),
+          unit: 'bytes',
+        ),
+      );
+    }
+    return _inner.send(request);
+  }
+
+  @override
+  void close() => _inner.close();
 }
 
 /// Collects RAM, frame timing, and wall-clock metrics during a benchmark run.
@@ -99,9 +131,14 @@ class BenchmarkCollector {
     }
   }
 
-  List<BenchmarkMetric> stopFrameTiming(String scenario) {
+  void cancelFrameTiming() {
+    if (!_collectingFrames) return;
     _collectingFrames = false;
     SchedulerBinding.instance.removeTimingsCallback(_onTimings);
+  }
+
+  List<BenchmarkMetric> stopFrameTiming(String scenario) {
+    cancelFrameTiming();
 
     final metrics = <BenchmarkMetric>[];
 
@@ -194,28 +231,30 @@ class BenchmarkCollector {
 
   // ── Output ──────────────────────────────────────────────────────────
 
-  /// File path on device where results are written as a backup to logcat.
-  /// Firebase Test Lab pulls this via --directories-to-pull=/sdcard/Download.
-  static const _androidResultsPath = '/sdcard/Download/benchmark_results.jsonl';
+  // A device can retain a previous install's Download file. Give this
+  // invocation its own backup and identify the same samples in logcat.
+  static final _suite = DateTime.now().microsecondsSinceEpoch;
+  static int _sample = 0;
 
   static Future<void> emitResults(List<BenchmarkMetric> metrics) async {
+    final lines = StringBuffer();
     for (final m in metrics) {
-      final line = 'BENCHMARK_RESULT:${jsonEncode(m.toJson())}';
-      // Always print for local development visibility and logcat fallback.
+      final row = m.toJson()
+        ..['suite_start_us'] = _suite
+        ..['sample_index'] = _sample++;
+      final line = 'BENCHMARK_RESULT:${jsonEncode(row)}';
       print(line);
+      lines.writeln(line);
     }
 
-    // Write to file on Android (for Firebase Test Lab). Skip on other platforms.
+    // Firebase Test Lab pulls /sdcard/Download. Logcat remains available
+    // when the app cannot write to shared storage.
+    if (!Platform.isAndroid) return;
     try {
-      final file = File(_androidResultsPath);
-      final sink = file.openWrite(mode: FileMode.append);
-      for (final m in metrics) {
-        sink.writeln('BENCHMARK_RESULT:${jsonEncode(m.toJson())}');
-      }
-      await sink.flush();
-      await sink.close();
-    } catch (_) {
-      // Expected to fail on iOS/macOS — results are captured via print/logcat.
+      final file = File('/sdcard/Download/traceway_benchmark_$_suite.jsonl');
+      await file.writeAsString(lines.toString(), mode: FileMode.append);
+    } on FileSystemException {
+      print('Could not write benchmark backup. Use the logcat results.');
     }
   }
 }

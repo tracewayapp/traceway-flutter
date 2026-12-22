@@ -93,14 +93,10 @@ jobs:
 
       - name: Extract benchmark results
         run: |
-          PULLED_FILE=$(find ./results -path "*/sdcard/Download/benchmark_results.jsonl" -type f 2>/dev/null | head -1)
-          if [ -n "$PULLED_FILE" ] && [ -s "$PULLED_FILE" ]; then
-            echo "=== Found pulled results file ==="
-            cat "$PULLED_FILE"
-          else
-            echo "=== Falling back to logcat grep ==="
-            grep -rh "BENCHMARK_RESULT:" ./results/ 2>/dev/null | sed 's/.*BENCHMARK_RESULT://' || echo "No results found"
-          fi
+          # A previous installation can leave a stale backup in Download.
+          LC_ALL=C grep -rhao 'BENCHMARK_RESULT:[^[:cntrl:]]*' ./results/ | \
+            python3 .github/scripts/extract_benchmark_results.py \
+              "${{ github.run_id }}" android "shiba" "34" "Pixel 8 (API 34)"
 
       - name: Show logcat (for debugging)
         if: always()

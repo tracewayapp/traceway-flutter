@@ -84,7 +84,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
   void _event() {
     final scope = Fieldmart.of(context);
     scope.telemetry.track('fm.checkout.step', {'step': 'payment', 'fm.run': scope.settings.run});
-    scope.telemetry.metric('fm.cart.value', scope.cart.totalCents / 100, {'currency': 'eur'});
+    scope.telemetry.metric('fm.cart.value', scope.cart.totalCents / 100, {'currency': 'usd'});
     _did('event fm.checkout.step and metric fm.cart.value sent');
   }
 
