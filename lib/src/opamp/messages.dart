@@ -222,7 +222,13 @@ ServerToAgent decodeServerToAgent(Uint8List buf) {
           } else if (f == 3 && w == wireLength) {
             eachField(er.bytes(), (rf, rw, rr) {
               if (rf != 1 || rw != wireVarint) return false;
-              error.retryAfterMs = rr.varint() ~/ 1000000;
+              final ns = rr.varint();
+              if (ns > 0) {
+                error.retryAfterMs = ns ~/ 1000000;
+              } else if (ns < 0) {
+                // Unsigned 64-bit value above Int64.max: cap at one day.
+                error.retryAfterMs = 86400 * 1000;
+              }
               return true;
             });
           } else {

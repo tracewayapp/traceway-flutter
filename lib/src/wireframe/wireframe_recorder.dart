@@ -140,6 +140,8 @@ class WireframeRecorder
       // The frames held show what was typed: none of them may go up now.
       // The screen is captured again, masked, as soon as the rate allows.
       _frames.clear();
+      _typingField = null;
+      _typedText = null;
       _captureSoon();
     }
   }
@@ -289,6 +291,8 @@ class WireframeRecorder
     if (!_running) return;
     _running = false;
     _pacer.stop();
+    _typingField = null;
+    _typedText = null;
     WidgetsBinding.instance.removeObserver(this);
     _pushBlank();
   }
@@ -297,6 +301,8 @@ class WireframeRecorder
   void clearBuffer() {
     _frames.clear();
     _pointers.clear();
+    _typingField = null;
+    _typedText = null;
     _capture.reset();
   }
 

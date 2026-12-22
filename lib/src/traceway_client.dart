@@ -2315,11 +2315,12 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       final session = _sessions?.current;
       if (session != null) {
         // A streaming session uploads its last segment, as when it ends
-        // on its own; wait for it before emitting session.end so the
-        // closing event carries the final segment's collection counters.
+        // on its own; wait for encoding (not network upload) before emitting
+        // session.end so the closing event carries the final segment's
+        // collection counters without stalling OTLP/metrics flushes.
         guarded('replay session', () => _replay.finish(session.id));
         final endNow = DateTime.now().millisecondsSinceEpoch;
-        await guardedAsync('replay drain', _replay.drain);
+        await guardedAsync('replay encodings', _replay.drainEncodings);
         guarded('session end', () => _emitSessionEnd(session, endNow));
       }
       // The session may go on after a restart: its memory is observed
@@ -2380,6 +2381,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     DateTime? time,
     Context? context,
     TracewayInteraction? interaction,
+    bool skipGlobalEnrich = false,
   }) {
     if (_shutdown) return;
     final timestamp = time ?? DateTime.now();
@@ -2404,12 +2406,15 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
                 attributes: attributes,
                 time: timestamp,
                 context: activeInteraction?.context ?? traced,
+                skipGlobalEnrich: skipGlobalEnrich,
               ),
           keep: _keptBeforeReady.contains(eventName));
       return;
     }
     final logger = _logger;
     if (logger == null) return;
+    final prevSkip = _skipGlobalEnrich;
+    _skipGlobalEnrich = skipGlobalEnrich;
     _emitDepth++;
     try {
       logger.emit(
@@ -2426,8 +2431,11 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       _log('emit failed: $e');
     } finally {
       _emitDepth--;
+      _skipGlobalEnrich = prevSkip;
     }
   }
+
+  bool _skipGlobalEnrich = false;
 
   /// How many records are being emitted right now, one inside the other: a
   /// record runs the triggers, and an `emit` action emits the next one from
@@ -2446,13 +2454,14 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   final Set<Future<void>> _pendingSessionEnds = {};
 
   void _emitSessionEnd(SessionInfo session, int endedAtMs,
-      {Map<String, Object>? attributes}) {
+      {Map<String, Object>? attributes, bool skipGlobalEnrich = false}) {
     if (!_reportedSessions.remove(session.id)) return;
     _emit(
       eventName: eventSessionEnd,
       severity: Severity.INFO,
       time: DateTime.fromMillisecondsSinceEpoch(endedAtMs),
       attributes: attributes ?? _sessionAttributes(session),
+      skipGlobalEnrich: skipGlobalEnrich,
     );
     _sessionClosed(session.id);
   }
@@ -2614,6 +2623,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       return;
     }
     final snapshot = _sessionAttributes(session);
+    final globalSnapshot = Map<String, Object>.of(_globalAttributes);
     final done = pending
         .then((_) {}, onError: (_) {})
         .timeout(_replay.drainTimeout, onTimeout: () {})
@@ -2621,11 +2631,18 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       if (_shutdown) return;
       guarded(
           'session end',
-          () => _emitSessionEnd(session, endedAtMs, attributes: {
-                ...snapshot,
-                ..._replay.budget.snapshot(session.id),
-                'traceway.replay.failed_segments': _recordings.failedSegments,
-              }));
+          () => _emitSessionEnd(
+                session,
+                endedAtMs,
+                attributes: {
+                  ...globalSnapshot,
+                  ...snapshot,
+                  ..._replay.budget.snapshot(session.id),
+                  'traceway.replay.failed_segments':
+                      _recordings.failedSegments,
+                },
+                skipGlobalEnrich: true,
+              ));
     });
     _pendingSessionEnds.add(done);
     done.whenComplete(() => _pendingSessionEnds.remove(done));
@@ -2645,7 +2662,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     // session's start from them and nothing else.
     final existing = record.attributes?.toMap() ?? const {};
     if (record.eventName == eventSessionEnd &&
-        existing[attrPreviousRun]?.value == true) {
+        (_skipGlobalEnrich || existing[attrPreviousRun]?.value == true)) {
       return true;
     }
     _globalAttributes.forEach((key, value) {

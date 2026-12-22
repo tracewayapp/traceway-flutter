@@ -470,11 +470,16 @@ class ReplayController {
   /// completing. Such a clip still uploads if it is ever made.
   Duration drainTimeout = const Duration(seconds: 10);
 
+  /// Waits for clips currently being encoded, up to [drainTimeout], without
+  /// waiting for network uploads.
+  Future<void> drainEncodings() => Future.wait(List.of(_encodings.keys))
+      .timeout(drainTimeout, onTimeout: () => const [])
+      .then((_) {});
+
   /// Waits for clips being encoded, up to [drainTimeout], and for their
   /// upload. Clips waiting for the app to come back are not waited for.
   Future<void> drain() async {
-    await Future.wait(List.of(_encodings.keys))
-        .timeout(drainTimeout, onTimeout: () => const []);
+    await drainEncodings();
     await transport.flush();
   }
 

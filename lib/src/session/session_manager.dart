@@ -109,7 +109,10 @@ class SessionManager {
     final idle = now - _lastActivityMs >= inactivityMs;
     final tooLong = now - session.startedAtMs >= maxDurationMs;
     if (!idle && !tooLong) return;
-    final endedAt = idle ? _lastActivityMs : session.startedAtMs + maxDurationMs;
+    final endedAt = idle
+        ? _lastActivityMs.clamp(
+            session.startedAtMs, session.startedAtMs + maxDurationMs)
+        : session.startedAtMs + maxDurationMs;
     _session = null;
     store.set(_storeKey, null);
     onEnd(session, endedAt);

@@ -193,8 +193,9 @@ class OpampHttpClient {
 
     final code = response.statusCode;
     if (code == 401 || code == 403 || code == 404 || code == 405 || code == 501) {
+      final wasStopped = _stopped;
       stop();
-      onStopped?.call(code);
+      if (!wasStopped) onStopped?.call(code);
       return;
     }
     if (code == 413) {
@@ -276,7 +277,12 @@ class OpampHttpClient {
   }
 
   void _backOff(int? retryAfterMs) {
-    _backoffMs = retryAfterMs ??
+    final bounded = retryAfterMs != null && retryAfterMs > 0
+        ? (retryAfterMs > _maxHeartbeatSeconds * 1000
+            ? _maxHeartbeatSeconds * 1000
+            : retryAfterMs)
+        : null;
+    _backoffMs = bounded ??
         (_backoffMs > 0
             ? (_backoffMs * 2 > _maxBackoffMs ? _maxBackoffMs : _backoffMs * 2)
             : _firstBackoffMs);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -382,6 +383,62 @@ void main() {
       await ok.poll();
       ok.stop();
       expect(order, ['config', 'connected']);
+    });
+
+    test('caps huge protobuf retry_after_nanoseconds and ignores zero',
+        () async {
+      // Encode ServerToAgent with ServerErrorResponse(type=UNAVAILABLE, retry_after_nanoseconds=0)
+      final zeroRetry = Uint8List.fromList([
+        0x12, 0x06, // field 2 (error_response), len 6
+        0x08, 0x02, // field 1 (type) = 2 (UNAVAILABLE)
+        0x1a, 0x02, // field 3 (retry_info), len 2
+        0x08, 0x00, // field 1 (retry_after_nanoseconds) = 0
+      ]);
+      // Encode ServerErrorResponse with huge retry_after_nanoseconds (10 days in ns)
+      final hugeNs = 10 * 86400 * 1000000000;
+      final varint = <int>[];
+      var v = hugeNs;
+      while (v >= 0x80) {
+        varint.add((v & 0x7f) | 0x80);
+        v >>>= 7;
+      }
+      varint.add(v);
+      final retryInfo = [0x08, ...varint];
+      final errBody = [0x08, 0x02, 0x1a, retryInfo.length, ...retryInfo];
+      final hugeRetry = Uint8List.fromList([0x12, errBody.length, ...errBody]);
+
+      final c1 = client((_, __) async => http.Response.bytes(zeroRetry, 503));
+      c1.start();
+      await c1.poll();
+      // Zero must not bypass exponential backoff (a follow-up poll while backing off is skipped).
+      expect(decodeServerToAgent(zeroRetry).errorResponse?.retryAfterMs, isNull);
+      await c1.poll();
+      expect(requests, hasLength(1));
+      c1.stop();
+
+      final c2 = client((_, __) async => http.Response.bytes(hugeRetry, 503));
+      c2.start();
+      await c2.poll();
+      // Huge retry_after_nanoseconds must not overflow into an immediate retry loop.
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(requests, hasLength(1));
+      c2.stop();
+    });
+
+    test('does not invoke onStopped if already stopped before 401 arrives',
+        () async {
+      final completer = Completer<http.Response>();
+      var stoppedCalls = 0;
+      final c = client(
+        (_, __) => completer.future,
+        onStopped: (_) => stoppedCalls++,
+      );
+      c.start();
+      final pending = c.poll();
+      c.stop();
+      completer.complete(http.Response('', 401));
+      await pending;
+      expect(stoppedCalls, 0);
     });
   });
 }

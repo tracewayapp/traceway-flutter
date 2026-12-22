@@ -235,7 +235,10 @@ class ScreenRecorder
 
       if (generation == _generation && byteData != null) {
         _buffer.push(CapturedFrame(
-          pngBytes: byteData.buffer.asUint8List(),
+          pngBytes: byteData.buffer.asUint8List(
+            byteData.offsetInBytes,
+            byteData.lengthInBytes,
+          ),
           width: width,
           height: height,
           timestamp: DateTime.now(),
@@ -260,7 +263,10 @@ class ScreenRecorder
       try {
         final byteData =
             await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-        return byteData!.buffer.asUint8List();
+        return byteData!.buffer.asUint8List(
+          byteData.offsetInBytes,
+          byteData.lengthInBytes,
+        );
       } finally {
         image.dispose();
       }
