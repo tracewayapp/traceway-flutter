@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:traceway/src/core/settings.dart';
 import 'package:traceway/src/persistence/state_store.dart';
 import 'package:traceway/src/replay/collection_budget.dart';
+import 'package:traceway/src/replay/json_size.dart';
 import 'package:traceway/src/replay/recordings_transport.dart';
 import 'package:traceway/src/replay/replay_controller.dart';
 import 'package:traceway/src/wireframe/segment_images.dart';
@@ -394,6 +395,41 @@ void main() {
       expect(counted(budget, 's2'), 90);
     });
 
+    test('two clips assembled together share the remaining image allowance',
+        () async {
+      final budget = CollectionBudget(maxImageBytes: 100);
+      final t = rig(budget);
+      t.controller.apply(Mode.stream, maxAgeMs: 600000);
+      t.recorder.addFrameForTest(frame(screen([rule(20, a)]), 1,
+          pictures: {20: sizes[20]!}));
+      t.at(5);
+      t.controller.flush(0, null);
+      // The first encode has not finished. The second runs on a separate
+      // isolate and sees room for both new pictures. Only c still fits
+      // when it returns.
+      for (var i = 5; i < 16; i++) {
+        t.recorder.addFrameForTest(
+            frame(screen([rule(21, b), rule(22, c)]), i,
+                pictures: {21: sizes[21]!, 22: sizes[22]!}));
+      }
+      t.at(16);
+      t.controller.flush(0, null);
+      await t.controller.drain();
+      expect(t.uploads, hasLength(2));
+      expect(t.recorder.lastClipIsolate, 'traceway wireframe clip');
+      expect(t.uploads.first, contains(a));
+      expect(t.uploads.last, isNot(contains(b)));
+      expect(t.uploads.last, contains(c));
+      expect(t.uploads.last, contains('"_cssText":""'));
+      expect(t.uploads.last, contains('width:37px;height:29px'));
+      expect(counted(budget, 's1'), 90);
+      final bytes = t.uploads.fold<int>(0, (total, body) {
+        final events = (jsonDecode(body)['segments'] as List).single['events'];
+        return total + 256 + approxJsonLength(events);
+      });
+      expect(budget.snapshot('s1')['traceway.collection.bytes'], bytes);
+    });
+
     test('a clip that is refused or dropped counts none', () async {
       // No room for any segment in the session's replay budget.
       final refused = CollectionBudget(maxBytes: 10, maxImageBytes: 100);
@@ -461,6 +497,54 @@ void main() {
       expect(t.uploads, hasLength(3));
       expect(t.uploads.last, contains(a));
       expect(counted(budget, 's1'), 150);
+    });
+
+    test('oversized saved counters cannot wrap into available room', () {
+      const largest = 0x7fffffffffffffff;
+      final store = StateStore(null);
+      store.set('budget', {
+        'sessionId': 's',
+        'bytes': largest,
+        'events': largest,
+        'dropped': largest,
+      });
+      final budget = CollectionBudget(store: store);
+      expect(budget.admit('s', 1), isFalse);
+      final counts = budget.snapshot('s');
+      expect(counts['traceway.collection.bytes'], largest);
+      expect(counts['traceway.collection.dropped'], largest);
+    });
+
+    test('a late segment cannot reset either session budget', () {
+      final store = StateStore(null);
+      final budget = CollectionBudget(maxBytes: 100, store: store);
+      budget.use('old');
+      expect(budget.admit('old', 90), isTrue);
+      budget.use('new');
+      expect(budget.admit('new', 80), isTrue);
+      budget.chargeImages('new', {1: 60});
+      expect(budget.admit('old', 20), isFalse);
+      expect(budget.admit('old', 10), isTrue);
+      expect(budget.snapshot('new')['traceway.collection.bytes'], 80);
+      expect(counted(budget, 'new'), 60);
+      expect(budget.chargedImages('new'), {1});
+      final restored = CollectionBudget(maxBytes: 100, store: store);
+      expect(restored.admit('new', 21), isFalse);
+      expect(counted(restored, 'new'), 60);
+    });
+
+    test('a stale encode cannot displace the active session without a store',
+        () {
+      final budget = CollectionBudget(maxBytes: 100)
+        ..use('first')
+        ..use('second')
+        ..use('active');
+      expect(budget.admit('active', 90), isTrue);
+      expect(budget.hasUploaded('first'), isFalse);
+      budget.snapshot(null);
+      expect(budget.admit('first', 1), isFalse);
+      expect(budget.admit('active', 11), isFalse);
+      expect(budget.admit('second', 100), isTrue);
     });
 
     test('the budget: 4 MiB a session, counted once a picture, kept', () {

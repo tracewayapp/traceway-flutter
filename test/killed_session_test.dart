@@ -205,6 +205,32 @@ void main() {
     expect(_of(h, 'traceway.session.update', session), isNotEmpty);
   });
 
+  test('the next segment index survives a kill as soon as the upload finishes',
+      () async {
+    final first = await startHarness(options: _withReplay, stateDirectory: dir);
+    first.client.replaySource = FakeReplaySource();
+    final session = first.client.currentSessionId!;
+    await first.client.flush();
+    expect(_read(state)['session']['segmentIndex'], 0);
+
+    expect(first.client.replay.flush(10000, null), isTrue);
+    await first.client.replay.drain();
+    expect(first.requestsTo('/api/recordings'), hasLength(1));
+    // Take the disk state immediately, before the next delayed state write.
+    final disk = _read(state);
+    await TracewayClient.resetForTest();
+    state.writeAsStringSync(jsonEncode(disk));
+    final second = await startHarness(options: _withReplay, stateDirectory: dir);
+    final source = FakeReplaySource();
+    second.client.replaySource = source;
+    expect(second.client.currentSessionId, session);
+    expect(second.client.replay.flush(10000, null), isTrue);
+    await second.client.replay.drain();
+    expect(source.captures.single.clipId, '${session}_1');
+    final counters = second.client.replay.budget.snapshot(session);
+    expect(counters['traceway.collection.events'], 2);
+  });
+
   test('a flush sends the counters, and only when they changed', () async {
     final (h, session) = await sessionWithReplay();
     await h.client.flush();
@@ -275,6 +301,52 @@ void main() {
     state.writeAsStringSync(jsonEncode(disk));
   }
 
+  test('an expired session keeps its own attributes across account changes',
+      () async {
+    final first = await startHarness(
+        options: const TracewayOptions(
+            remoteConfig: false, attributes: {'user.id': 'ada'}),
+        stateDirectory: dir);
+    final session = first.client.currentSessionId!;
+    first.client.setAttribute('account.plan', 'basic');
+    toBackground(first);
+    await first.client.flush();
+    final disk = _read(state);
+    await TracewayClient.resetForTest();
+    state.writeAsStringSync(jsonEncode(disk));
+    age(20 * 60 * 1000);
+
+    final next = await startHarness(
+        options: const TracewayOptions(remoteConfig: false, attributes: {
+          'user.id': 'grace',
+          'user.email': 'grace@example.com',
+        }),
+        stateDirectory: dir);
+    await next.client.flush();
+    final end = _of(next, 'session.end', session).single;
+    expect(attr(end, 'user.id'), 'ada');
+    expect(attr(end, 'account.plan'), 'basic');
+    expect(attr(end, 'user.email'), isNull);
+    final start = next.named('session.start').single;
+    expect(attr(start, 'user.id'), 'grace');
+    expect(attr(start, 'user.email'), 'grace@example.com');
+    expect(attr(start, 'account.plan'), isNull);
+  });
+
+  test('shutdown after expiry ends the session at its last activity', () async {
+    TracewayClient.sessionInactivityOverride = const Duration(milliseconds: 100);
+    addTearDown(() => TracewayClient.sessionInactivityOverride = null);
+    final h = await startHarness(stateDirectory: dir);
+    final session = h.client.currentSessionId!;
+    final idleSince = DateTime.now().millisecondsSinceEpoch;
+    // The 30-second periodic check has not fired yet.
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    await h.client.shutdown();
+    final end = _of(h, 'session.end', session).single;
+    expect(_ms(end), lessThanOrEqualTo(idleSince));
+    expect(_read(state)['session'], isNull);
+  });
+
   test('a session shutdown ended is not ended again by a later launch',
       () async {
     final h = await startHarness(options: _withReplay, stateDirectory: dir);
@@ -305,6 +377,80 @@ void main() {
     final end = _of(next, 'session.end', session).single;
     expect(attr(end, 'traceway.collection.events'), 1);
     expect(next.named('session.start'), isEmpty);
+  });
+
+  test('enabling sessions does not report an earlier opted-out session',
+      () async {
+    final first = await startHarness(
+        options: const TracewayOptions(remoteConfig: false, sessions: false),
+        stateDirectory: dir);
+    final session = first.client.currentSessionId!;
+    await first.client.flush();
+    final disk = _read(state);
+    await TracewayClient.resetForTest();
+    state.writeAsStringSync(jsonEncode(disk));
+    age(20 * 60 * 1000);
+    final next = await startHarness(stateDirectory: dir);
+    await next.client.flush();
+    expect(_of(next, 'session.end', session), isEmpty);
+    expect(next.named('session.start'), hasLength(1));
+  });
+
+  test('a quick restart with reporting off closes only the reported activity',
+      () async {
+    final first = await startHarness(
+        options: const TracewayOptions(
+            remoteConfig: false, attributes: {'user.id': 'ada'}),
+        stateDirectory: dir);
+    final session = first.client.currentSessionId!;
+    toBackground(first);
+    await first.client.flush();
+    final disk = _read(state);
+    await TracewayClient.resetForTest();
+    state.writeAsStringSync(jsonEncode(disk));
+    age(60 * 1000);
+    final lastActivity = _read(state)['session']['lastActivityMs'];
+
+    final next = await startHarness(
+        options: const TracewayOptions(
+            remoteConfig: false,
+            sessions: false,
+            attributes: {'user.id': 'grace', 'region': 'west'}),
+        stateDirectory: dir);
+    expect(next.client.currentSessionId, session);
+    next.client.markActivity();
+    await next.client.shutdown();
+
+    expect(next.named('session.start'), isEmpty);
+    expect(next.named('traceway.session.update'), isEmpty);
+    final end = _of(next, 'session.end', session).single;
+    expect(_ms(end), lastActivity);
+    expect(attr(end, 'user.id'), 'ada');
+    expect(attr(end, 'region'), isNull);
+    expect(_read(state)['openSession'], isNull);
+  });
+
+  test('turning reporting on starts at opt-in even on a quick restart',
+      () async {
+    const disabled = TracewayOptions(remoteConfig: false, sessions: false);
+    final first = await startHarness(options: disabled, stateDirectory: dir);
+    final unreported = first.client.currentSessionId!;
+    await first.client.shutdown();
+
+    final second = await startHarness(options: disabled, stateDirectory: dir);
+    expect(second.client.currentSessionId, unreported);
+    await second.client.shutdown();
+    age(60 * 1000);
+
+    final enabledAt = DateTime.now().millisecondsSinceEpoch;
+    final next = await startHarness(stateDirectory: dir);
+    await next.client.flush();
+    expect(next.client.currentSessionId, isNot(unreported));
+    final start = next.named('session.start').single;
+    expect(_ms(start), greaterThanOrEqualTo(enabledAt));
+    expect(attr(start, 'session.id'), next.client.currentSessionId);
+    expect(_of(next, 'session.end', unreported), isEmpty);
+    expect(_of(next, 'traceway.session.update', unreported), isEmpty);
   });
 
   test('a shorter inactivity timeout ends a killed session sooner',

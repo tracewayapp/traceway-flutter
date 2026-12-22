@@ -18,6 +18,7 @@ const String eventCollectionHealth = 'traceway.collection.health';
 
 const String attrSessionId = 'session.id';
 const String attrSessionStartedAt = 'traceway.session.started_at';
+const String attrPreviousRun = 'traceway.previous_run';
 const String attrExceptionId = 'traceway.exception.id';
 const String attrReplayStatus = 'traceway.replay.status';
 

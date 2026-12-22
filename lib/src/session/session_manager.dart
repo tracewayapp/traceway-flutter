@@ -9,9 +9,12 @@ const int defaultMaxDurationMs = 60 * 60 * 1000;
 const String _storeKey = 'session';
 
 class SessionInfo {
-  const SessionInfo(this.id, this.startedAtMs);
+  const SessionInfo(this.id, this.startedAtMs, {this.previousActivityMs});
   final String id;
   final int startedAtMs;
+
+  /// Last activity before this launch when resuming a saved session.
+  final int? previousActivityMs;
 }
 
 /// One session per app run, ended after [inactivityMs] without user activity
@@ -23,6 +26,7 @@ class SessionManager {
     required this.onStart,
     required this.onEnd,
     this.onEndedBetweenRuns,
+    this.reportingEnabled,
     this.inactivityMs = defaultInactivityMs,
     this.maxDurationMs = defaultMaxDurationMs,
     int Function()? now,
@@ -36,6 +40,7 @@ class SessionManager {
   /// crashed) and that expired before this start: called at [start], before
   /// the new session's [onStart], with the session's last activity.
   final void Function(SessionInfo session, int endedAtMs)? onEndedBetweenRuns;
+  final bool Function()? reportingEnabled;
   final int inactivityMs;
   final int maxDurationMs;
   final int Function() _now;
@@ -44,6 +49,7 @@ class SessionManager {
   int _lastActivityMs = 0;
   int _segmentIndex = 0;
   int _lastPersistMs = 0;
+  bool _unreported = false;
   Timer? _timer;
 
   SessionInfo? get current => _session;
@@ -72,6 +78,8 @@ class SessionManager {
   /// covers what was recorded until then), and its inactivity counts from
   /// then. Stored at once.
   void leftForeground() {
+    // The periodic check can be late, especially when the app is suspended.
+    check();
     if (_session == null) return;
     _lastActivityMs = _now();
     _persist();
@@ -101,7 +109,7 @@ class SessionManager {
     final idle = now - _lastActivityMs >= inactivityMs;
     final tooLong = now - session.startedAtMs >= maxDurationMs;
     if (!idle && !tooLong) return;
-    final endedAt = idle ? _lastActivityMs : now;
+    final endedAt = idle ? _lastActivityMs : session.startedAtMs + maxDurationMs;
     _session = null;
     store.set(_storeKey, null);
     onEnd(session, endedAt);
@@ -109,24 +117,39 @@ class SessionManager {
 
   void _open() {
     final now = _now();
+    _unreported = reportingEnabled?.call() == false;
     final stored = store.get(_storeKey);
     SessionInfo? resumed;
-    if (stored is Map) {
+    // Keep correlation while reporting is off. Opting in must not backdate
+    // a session to a launch that never sent a start.
+    if (stored is Map && (_unreported || stored['unreported'] != true)) {
       final id = stored['id'];
       final startedAt = stored['startedAtMs'];
       final lastActivity = stored['lastActivityMs'];
-      if (id is String && startedAt is int && lastActivity is int) {
-        if (now - lastActivity < inactivityMs &&
+      // A clock correction can leave the entire saved session in the future.
+      if (id is String &&
+          id.isNotEmpty &&
+          startedAt is int &&
+          startedAt >= 0 &&
+          lastActivity is int &&
+          lastActivity >= startedAt &&
+          lastActivity <= now) {
+        // The server stores each recording by session and int32 index.
+        // Guessing zero for a damaged counter overwrites the first file.
+        final index = stored['segmentIndex'];
+        if (index is int &&
+            index >= 0 &&
+            index < 0x7fffffff &&
+            now - lastActivity < inactivityMs &&
             now - startedAt < maxDurationMs) {
-          resumed = SessionInfo(id, startedAt);
-          _segmentIndex = stored['segmentIndex'] is int
-              ? stored['segmentIndex'] as int
-              : 0;
+          resumed = SessionInfo(id, startedAt, previousActivityMs: lastActivity);
+          _segmentIndex = index;
         } else {
           // Nothing ended it while the app ran: it ends now, at the last
           // thing it did.
           store.set(_storeKey, null);
-          onEndedBetweenRuns?.call(SessionInfo(id, startedAt), lastActivity);
+          final end = lastActivity.clamp(startedAt, startedAt + maxDurationMs);
+          onEndedBetweenRuns?.call(SessionInfo(id, startedAt), end);
         }
       }
     }
@@ -147,6 +170,7 @@ class SessionManager {
       'startedAtMs': session.startedAtMs,
       'lastActivityMs': _lastActivityMs,
       'segmentIndex': _segmentIndex,
+      if (_unreported) 'unreported': true,
     });
   }
 }

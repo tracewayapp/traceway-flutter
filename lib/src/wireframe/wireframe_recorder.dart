@@ -615,13 +615,14 @@ class WireframeRecorder
           '${stats.captures}; ${stats.medianRate ?? '-'}/s, '
           '${stats.dropped} dropped, interval ${_pacer.intervalMs} ms)');
     }
-    return SessionRecordingPayload(
+    return WireframeRecordingPayload(
       clipId: clipId,
       events: clip.events,
       startedAt: start,
       endedAt: end,
       approxBytes: clip.bytes,
       pictures: clip.pictures,
+      omitPicture: clip.omitPicture,
     );
   }
 

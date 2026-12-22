@@ -206,11 +206,7 @@ class OpampHttpClient {
     if (code == 429 ||
         code >= 500 ||
         message?.errorResponse?.type == ServerErrorTypes.unavailable) {
-      final header = int.tryParse(response.headers['retry-after'] ?? '');
-      final retryAfter = header != null && header > 0
-          ? header * 1000
-          : message?.errorResponse?.retryAfterMs;
-      _backOff(retryAfter);
+      _backOff(retryAfterMs(response) ?? message?.errorResponse?.retryAfterMs);
       return;
     }
     if (code < 200 || code >= 300 || message == null) {

@@ -59,7 +59,11 @@ typedef SegmentPicture = ({int id, int bytes});
 /// not passed by it and the ones this segment added before it. Without a
 /// budget ([room] null) every picture is carried. A picture left out keeps
 /// its node and its layout, as one over the segment's own limit does.
-({Map<int, int> carried, int omitted}) budgetWireframeSegmentPictures(
+({
+  Map<int, int> carried,
+  int omitted,
+  Map<int, List<Map<String, Object?>>> styles,
+}) budgetWireframeSegmentPictures(
   List<Map<String, Object?>> events,
   Map<int, SegmentPicture> pictures, {
   required int? room,
@@ -67,7 +71,8 @@ typedef SegmentPicture = ({int id, int bytes});
 }) {
   final carried = <int, int>{};
   final omitted = <int>{};
-  if (pictures.isEmpty) return (carried: carried, omitted: 0);
+  final styles = <int, List<Map<String, Object?>>>{};
+  if (pictures.isEmpty) return (carried: carried, omitted: 0, styles: styles);
   var added = 0;
   for (final node in _serializedNodes(events)) {
     final picture = pictures[node['id']];
@@ -89,9 +94,13 @@ typedef SegmentPicture = ({int id, int bytes});
     }
     if (omitted.contains(picture.id)) {
       node['attributes'] = {...attrs, '_cssText': ''};
+    } else {
+      // Another clip may use the remaining room while this one is being
+      // built. Keep just the emitted nodes so a recheck needn't walk it.
+      (styles[picture.id] ??= []).add(node);
     }
   }
-  return (carried: carried, omitted: omitted.length);
+  return (carried: carried, omitted: omitted.length, styles: styles);
 }
 
 /// Keep the recorded layout and event sequence when the pictures in this

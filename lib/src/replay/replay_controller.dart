@@ -78,6 +78,10 @@ class ReplayController {
   /// only: when the app is killed in the background they are lost.
   final List<_Retry> _retries = [];
 
+  // A finished clip can outlive its recorder. A retry needs the original
+  // buffer, which is cleared on detach, even if the same recorder returns.
+  int _attachment = 0;
+
   /// How many failed clips wait for the app to come back, the newest kept.
   static const int maxRetries = 3;
 
@@ -88,9 +92,13 @@ class ReplayController {
 
   void attach(ReplaySource? source) {
     final previous = _source;
-    if (previous != null && !identical(previous, source)) previous.stop();
-    // Frames another recorder captured are not this one's to encode.
-    if (!identical(previous, source)) _retries.clear();
+    if (previous != null && !identical(previous, source)) {
+      // A detached recorder can miss a policy change before it returns.
+      _attachment++;
+      _retries.clear();
+      previous.stop();
+      previous.clearBuffer();
+    }
     if (source == null) _stopTimer();
     _source = source;
     _sync();
@@ -103,7 +111,7 @@ class ReplayController {
     final effective =
         mode == Mode.stream && !sessionSampled ? Mode.buffer : mode;
     final previous = _mode;
-    if (previous == Mode.stream && effective != Mode.stream) {
+    if (previous == Mode.stream && effective == Mode.buffer) {
       if (_sessionStarting) {
         // A session that starts outside the sample streamed only for the
         // moment between its start and this call, with the mode of the
@@ -135,15 +143,15 @@ class ReplayController {
   void _sync() {
     final source = _source;
     if (_mode != Mode.stream) _stopTimer();
-    if (source == null) return;
     if (_mode == Mode.off) {
-      if (source.isRunning) source.stop();
-      source.clearBuffer();
-      transport.discard();
-      _retries.clear();
+      // Even a detached recorder can have an encode still in flight.
+      dropUnsent();
       _sessionCursor = null;
+      if (source != null && source.isRunning) source.stop();
+      source?.clearBuffer();
       return;
     }
+    if (source == null) return;
     if (!source.isRunning) source.start();
     if (_mode == Mode.stream) {
       _segmentTimer ??= Timer.periodic(Duration(milliseconds: segmentMs),
@@ -161,6 +169,8 @@ class ReplayController {
   /// retry, or still being made) show what may no longer be uploaded.
   void dropUnsent() {
     _generation++;
+    _retries.clear();
+    _encodings.clear();
     transport.discard();
   }
 
@@ -277,6 +287,7 @@ class ReplayController {
     final budgetSession =
         retry == null ? session ?? sessionId() : retry.budgetSession;
     final generation = _generation;
+    final attachment = _attachment;
     final future = () async {
       try {
         SessionRecordingPayload? clip;
@@ -292,7 +303,7 @@ class ReplayController {
         if (clip == null) {
           // The platform encoder may not work in the background: tried
           // again once the app is back, while the frames are in the ring.
-          if (_away && retry == null) {
+          if (_away && retry == null && attachment == _attachment) {
             _retries.add((
               since: since,
               until: until,
@@ -306,6 +317,26 @@ class ReplayController {
           return;
         }
         if (clip.events.isEmpty) return;
+        // Two overlapping encodes can both have seen the same room.
+        // Recheck synchronously with admission and keep the layout.
+        var size = clip.approxBytes;
+        final pictures = <int, int>{};
+        if (clip.pictures.isNotEmpty) {
+          var room = budget.imageRoom(budgetSession);
+          final charged = budget.chargedImages(budgetSession);
+          for (final MapEntry(key: id, value: bytes) in clip.pictures.entries) {
+            if (!charged.contains(id)) {
+              if (bytes > room) {
+                if (clip is! WireframeRecordingPayload) return;
+                final removed = clip.omitPicture(id);
+                if (size != null) size -= removed;
+                continue;
+              }
+              room -= bytes;
+            }
+            pictures[id] = bytes;
+          }
+        }
         final segment = RecordingSegment(
           exceptionId: exceptionId,
           sessionId: session,
@@ -313,7 +344,7 @@ class ReplayController {
           events: clip.events,
           startedAt: clip.startedAt,
           endedAt: clip.endedAt,
-          approxBytes: clip.approxBytes,
+          approxBytes: size,
         );
         if (!budget.admit(
             budgetSession, 256 + segment.bytes, clip.events.length)) {
@@ -322,7 +353,14 @@ class ReplayController {
         }
         // Its pictures leave the device with it: counted now, each once per
         // session, not when they were made.
-        budget.chargeImages(budgetSession, clip.pictures);
+        budget.chargeImages(budgetSession, pictures);
+        // A kill after upload but before the delayed state write would
+        // let the next run overwrite this segment.
+        final saving = index == null ? null : budget.flush();
+        if (saving != null) {
+          await saving;
+          if (generation != _generation) return;
+        }
         transport.send([segment]);
       } catch (_) {
         // Anything else that fails loses the clip, never the app.
@@ -423,7 +461,10 @@ class ReplayController {
 
   void stop() {
     _stopTimer();
+    _generation++;
+    _encodings.clear();
     _retries.clear();
+    transport.close();
     _source?.stop();
   }
 }

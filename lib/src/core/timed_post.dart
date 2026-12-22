@@ -2,6 +2,17 @@ import 'dart:async';
 
 import 'package:http/http.dart' as http;
 
+/// Retry-After in seconds. Cap it at one day before converting to
+/// milliseconds so a large header cannot overflow to a negative delay.
+int? retryAfterMs(http.Response response) {
+  final seconds = int.tryParse(
+    response.headers['retry-after'] ?? '',
+    radix: 10,
+  );
+  if (seconds == null || seconds <= 0) return null;
+  return seconds.clamp(1, Duration.secondsPerDay) * 1000;
+}
+
 /// POSTs [body] to [url] and gives the server [timeout] to answer in full.
 /// A request that takes longer is aborted, not left on its way: its socket
 /// is closed and what was left of its body is not uploaded behind the retry

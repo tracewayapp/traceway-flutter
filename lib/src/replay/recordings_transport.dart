@@ -77,6 +77,7 @@ List<int> _encodeBody(Map<String, Object?> body) =>
     gzip.encode(JsonUtf8Encoder().convert(body));
 
 const List<int> _defaultRetryDelaysMs = [5000, 30000, 120000];
+typedef _Delay = ({int ms, bool fromServer, bool requeue});
 
 /// The server refuses this one batch for good: it is dropped, and the next
 /// is sent. A 401, 403 or 404 refuses them all: see [RefusalGate].
@@ -122,9 +123,10 @@ class RecordingsTransport {
   final void Function()? onFailed;
   final List<_Batch> _queue = [];
   int _queuedBytes = 0;
-  Timer? _timer;
+  ({Timer timer, bool fromServer})? _scheduled;
   Future<void>? _inFlight;
   int _generation = 0;
+  bool _closed = false;
 
   int failedSegments = 0;
   int sentSegments = 0;
@@ -159,7 +161,7 @@ class RecordingsTransport {
   int get pending => _queue.fold(0, (n, b) => n + b.segments.length);
 
   void send(List<RecordingSegment> segments) {
-    if (segments.isEmpty) return;
+    if (_closed || segments.isEmpty) return;
     final batch = _Batch(segments);
     // Paused after a refusal: given up as the refused batch was.
     if (_gate.paused) {
@@ -168,12 +170,16 @@ class RecordingsTransport {
     }
     _queue.add(batch);
     _queuedBytes += batch.bytes;
+    _trimQueue();
+    if (_scheduled == null) _schedule(0);
+  }
+
+  void _trimQueue() {
     while (_queuedBytes > maxQueuedBytes && _queue.length > 1) {
       final dropped = _queue.removeAt(0);
       _queuedBytes -= dropped.bytes;
       _failed(dropped);
     }
-    _schedule(0);
   }
 
   /// Forgets what waits to be sent; a request already made is not retried.
@@ -181,24 +187,38 @@ class RecordingsTransport {
     _generation++;
     _queue.clear();
     _queuedBytes = 0;
-    _timer?.cancel();
-    _timer = null;
+    // Retry-After covers this endpoint, including newly masked recordings.
+    if (!_closed && _scheduled?.fromServer == true) return;
+    _scheduled?.timer.cancel();
+    _scheduled = null;
+  }
+
+  /// The final flush is over. No retry may outlive this client.
+  void close() {
+    _closed = true;
+    discard();
   }
 
   Future<void> flush() async {
-    _timer?.cancel();
-    _timer = null;
     final running = _inFlight;
     if (running != null) await running;
+    // A flush can skip our backoff. An active Retry-After still applies,
+    // including one received while the flush was waiting for a request.
+    if (_scheduled?.fromServer == true) return;
+    _scheduled?.timer.cancel();
+    _scheduled = null;
     await _drain();
   }
 
-  void _schedule(int delayMs) {
-    if (_timer != null) return;
-    _timer = Timer(Duration(milliseconds: delayMs), () {
-      _timer = null;
+  void _schedule(int ms, {bool fromServer = false}) {
+    // A segment added during an upload may have scheduled an immediate
+    // drain. The response's retry delay takes precedence.
+    _scheduled?.timer.cancel();
+    final timer = Timer(Duration(milliseconds: ms), () {
+      _scheduled = null;
       unawaited(guardedAsync('replay upload', _drain));
     });
+    _scheduled = (timer: timer, fromServer: fromServer);
   }
 
   Future<void> _drain() {
@@ -209,12 +229,20 @@ class RecordingsTransport {
         final batch = _queue.removeAt(0);
         _queuedBytes -= batch.bytes;
         final generation = _generation;
-        final retryAfterMs = await _post(batch, generation);
-        if (generation != _generation) continue;
-        if (retryAfterMs != null) {
-          _queue.insert(0, batch);
-          _queuedBytes += batch.bytes;
-          _schedule(retryAfterMs);
+        final retry = await _post(batch, generation);
+        if (_closed) return;
+        if (retry != null) {
+          // Consent may have changed while waiting for the response. Keep
+          // the server's delay without putting the old clip back.
+          final discarded = generation != _generation;
+          if (discarded && !retry.fromServer) continue;
+          if (!discarded && retry.requeue) {
+            _queue.insert(0, batch);
+            _queuedBytes += batch.bytes;
+            // Newer batches may have filled the queue during this request.
+            _trimQueue();
+          }
+          _schedule(retry.ms, fromServer: retry.fromServer);
           return;
         }
       }
@@ -224,10 +252,9 @@ class RecordingsTransport {
     return future;
   }
 
-  /// Returns null when the batch is done (sent or given up), else how long to
-  /// wait before retrying. A batch discarded while its body was made is not
-  /// posted.
-  Future<int?> _post(_Batch batch, int generation) async {
+  /// Returns the delay before the next request, if any. A batch discarded
+  /// while its body was made is never posted.
+  Future<_Delay?> _post(_Batch batch, int generation) async {
     batch.attempts++;
     http.Response response;
     try {
@@ -266,17 +293,21 @@ class RecordingsTransport {
       _failed(batch);
       return null;
     }
-    final retryAfter = int.tryParse(response.headers['retry-after'] ?? '');
-    return _retryDelay(
-        batch, retryAfter != null && retryAfter > 0 ? retryAfter * 1000 : null);
+    return _retryDelay(batch, retryAfterMs(response));
   }
 
-  int? _retryDelay(_Batch batch, int? requested) {
-    if (batch.attempts > _retryDelaysMs.length) {
+  _Delay? _retryDelay(_Batch batch, int? requested) {
+    // Retry-After also covers the next batch if this was the last attempt.
+    final requeue = batch.attempts <= _retryDelaysMs.length;
+    if (!requeue) {
       _failed(batch);
-      return null;
+      if (requested == null) return null;
     }
-    return requested ?? _retryDelaysMs[batch.attempts - 1];
+    return (
+      ms: requested ?? _retryDelaysMs[batch.attempts - 1],
+      fromServer: requested != null,
+      requeue: requeue,
+    );
   }
 
   void _failed(_Batch batch) {

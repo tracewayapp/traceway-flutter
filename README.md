@@ -174,6 +174,8 @@ Logs carry a level, so the timeline shows warnings and errors and the console's 
 
 Each log says where it came from in `log.source` (`logging`, `api` or `print`). Debug and trace logs are dropped unless the console's minimum severity (`info` by default) is lowered in the settings.
 
+If logs disappear during a burst, check Issues for `traceway.review.reason=client_log_rate_limit`. Traceway limits ordinary records per project and client IP, so devices sharing an IP can use the same allowance. The issue shows the server’s limit in `traceway.logs.limit_30s` and the number dropped from the triggering batch in `traceway.logs.dropped`. The SDK does not retry a partially accepted batch.
+
 ### Actions and events
 
 ```dart
@@ -202,6 +204,12 @@ Traceway.clearAttributes(); // also the ones from TracewayOptions.attributes
 ```
 
 There is no `setUser`: a user is the `user.id` attribute, as in the browser SDK. Up to 64 attributes are kept. A change sends a `traceway.session.update`, so the session gets a `user.id` set after sign-in at once (changes made together send one), and asks the server for settings about 2 seconds later, so a rule targeting the attribute applies soon: a value that changes all the time (a counter, a position) costs those two requests each time, and does not belong in an attribute. `Traceway.refreshConfig()` asks at once. `Traceway.getInstanceId()` is the installation's id (`service.instance.id`) a dashboard capture can target (null until the SDK has started: `await Traceway.ready` first), and `Traceway.currentSessionId` the current session's `session.id`.
+
+With `persistToDisk` and session reporting enabled, the SDK saves the open session’s attributes, including `user.id`. If the process dies and the session expires, the next launch uses those saved attributes to send `session.end`. Signing in as someone else does not change the earlier session’s owner. Remove `user.id` on sign-out and keep secrets out of global attributes.
+
+`sessions: false` disables reporting of new sessions. The SDK still assigns a `session.id` to correlate other enabled signals, and `Traceway.currentSessionId` returns it after startup. Configure screen capture and other signals separately.
+
+If you restart with reporting off, Flutter closes an earlier open session at its last saved activity using the earlier attributes. Turning reporting back on at a later launch starts a fresh session, even inside the inactivity window.
 
 ### Interactions
 
@@ -595,7 +603,9 @@ Traceway.count('cart.add');
 Traceway.setMetricDimension('experiment', 'b'); // `custom.experiment` on every metric
 ```
 
-A metric or count recorded while the SDK is still starting (in `main` right after `Traceway.run`, in the first `initState`) is kept and recorded once it is ready. `captureMetrics: false` turns it all off. A rule's `metrics` section switches metrics off (`enabled`), samples sessions (`sampleRate`; counts are weighted back by the server) or changes the upload interval (`flushSeconds`, 30–3600). An upload that fails is kept and retried once.
+You can call `Traceway.metric` and `Traceway.count` as soon as initialization begins. The SDK takes a snapshot of the dimensions you pass with each call. It buffers up to 64 observations during startup, including built-in metrics, and applies the first session’s sampling settings.
+
+`captureMetrics: false` turns it all off. A rule's `metrics` section switches metrics off (`enabled`), samples sessions (`sampleRate`; counts are weighted back by the server) or changes the upload interval (`flushSeconds`, 30–3600). An upload that fails is kept and retried once.
 
 ## Send telemetry to another OpenTelemetry provider
 
@@ -892,6 +902,8 @@ The SDK's own tests run with `flutter test -j 1` (unit and widget tests in `test
 **Wireframe regression suite.** `tool/e2e/wireframe` runs a gallery app (`example/lib/wireframe_suite`: 26 scenarios and over 100 checkpoints of layouts, scrolling, animations, gestures, overlays, images and platform views) through the recorder on Linux desktop and compares every replayed screen in rrweb-player with the app's own picture of it (SSIM, edge alignment, color) and with a baseline rendering; see its README.
 
 **End-to-end.** `tool/e2e/run.py` drives `example/lib/e2e_main.dart` against a real Traceway server (Linux desktop or an Android device) and checks the issue, breadcrumbs, taps, spans, sessions, wireframe clips, triggers, captures, metrics and the external-collector and standalone setups.
+
+Use a dedicated test project because existing rules can affect results. The runner targets its temporary rules and captures to the test installation and removes them on exit, including when a check fails. Run `python3 -m unittest discover -s tool/e2e -p test_run.py` to check cleanup without a server.
 
 **Performance.** The benchmark harness lives in [`example/integration_test/`](example/integration_test/) (ten workloads: idle, scroll, navigation, video playback, exception bursts, and combinations, each with no SDK, the SDK idle, recording, and recording with disk persistence) and runs as a GitHub Action, the [Performance Benchmarks workflow](.github/workflows/benchmark.yml) — re-run it on your own device tier any time.
 

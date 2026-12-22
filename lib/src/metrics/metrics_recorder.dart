@@ -401,7 +401,11 @@ class MetricsRecorder {
   /// An app-defined distribution, e.g. `checkout.duration`.
   void metric(String name, double value, [Map<String, Object>? dims]) {
     if (!_isCustomName(name)) return;
-    if (_defer(() => metric(name, value, dims))) return;
+    if (!_ready) {
+      // Caller-owned maps and their values may change before startup ends.
+      final labels = _customDims(dims);
+      if (_defer(() => metric(name, value, labels))) return;
+    }
     if (!active) return;
     _aggregator.observe(name, value, dims: _customDims(dims));
   }
@@ -409,7 +413,10 @@ class MetricsRecorder {
   /// An app-defined counter.
   void count(String name, [double n = 1, Map<String, Object>? dims]) {
     if (!_isCustomName(name)) return;
-    if (_defer(() => count(name, n, dims))) return;
+    if (!_ready) {
+      final labels = _customDims(dims);
+      if (_defer(() => count(name, n, labels))) return;
+    }
     if (!active) return;
     _aggregator.count(name, n, _customDims(dims));
   }

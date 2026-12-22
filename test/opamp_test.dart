@@ -281,6 +281,28 @@ void main() {
       }
     });
 
+    testWidgets(
+      'a large Retry-After cannot overflow to a short poll interval',
+      (tester) async {
+        final c = client(
+          (_, index) async => index == 0
+              ? http.Response(
+                  '',
+                  503,
+                  headers: {'retry-after': '9223372036854776'},
+                )
+              : http.Response('', 401),
+        );
+        addTearDown(c.stop);
+        c.start();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 86399));
+        expect(requests, hasLength(1));
+        await tester.pump(const Duration(seconds: 1));
+        expect(requests, hasLength(2));
+      },
+    );
+
     test('backs off instead of polling again after a server error', () async {
       final c = client((_, __) async =>
           http.Response('', 503, headers: {'retry-after': '60'}));

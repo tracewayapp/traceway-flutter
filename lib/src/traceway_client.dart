@@ -518,7 +518,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     return _buffer.snapshot();
   }
 
-  /// The current session, or null when sessions are off.
+  /// The current correlation id, or null before startup. Disabling session
+  /// reporting leaves the id available for other signals.
   String? get currentSessionId => _sessions?.currentId;
 
   /// The OpenTelemetry tracer of this installation, for spans of the app's
@@ -731,6 +732,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       onStart: _onSessionStart,
       onEnd: _onSessionEnd,
       onEndedBetweenRuns: _onSessionEndedBetweenRuns,
+      reportingEnabled: () => _control.settings.sessionsEnabled,
       inactivityMs: sessionInactivityOverride?.inMilliseconds ??
           defaultInactivityMs,
     )..start();
@@ -1449,7 +1451,16 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   void _sessionEventSent(SessionInfo session, Map<String, Object> attributes) {
     _countersSession = session.id;
     _sentCounters = _replay.budget.snapshot(session.id);
-    _store.set(_openSessionKey, {'id': session.id, 'attributes': attributes});
+    _rememberSession(session, attributes);
+  }
+
+  void _rememberSession(SessionInfo session, Map<String, Object> attributes) {
+    // The router adds the globals to the outgoing record. Keep the same
+    // values for a later launch that has to close this user's session.
+    _store.set(_openSessionKey, {
+      'id': session.id,
+      'attributes': {..._globalAttributes, ...attributes},
+    });
   }
 
   void _sessionClosed(String session) {
@@ -1477,8 +1488,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     if (!_reportedSessions.contains(session.id)) return false;
     final counters = _replay.budget.snapshot(session.id);
     if (_countersSession == session.id && mapEquals(counters, _sentCounters)) {
-      _store.set(_openSessionKey,
-          {'id': session.id, 'attributes': _sessionAttributes(session)});
+      _rememberSession(session, _sessionAttributes(session));
       return false;
     }
     _emitSessionUpdate(session);
@@ -2268,6 +2278,8 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
       await guardedAsync('logging cancel', () => logging?.cancel());
       await ready;
       guarded('session end', () {
+        // Shutdown can fall between expiry and the next session check.
+        _sessions?.check();
         final session = _sessions?.current;
         if (session != null) {
           // A streaming session uploads its last segment, as when it ends
@@ -2411,6 +2423,10 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     if (_options.captureMetrics) {
       guarded('memory peak', () => _reportRememberedPeak(session.id));
     }
+    _endStoredSession(session, endedAtMs);
+  }
+
+  void _endStoredSession(SessionInfo session, int endedAtMs) {
     final open = _store.get(_openSessionKey);
     if (open is! Map || open['id'] != session.id) return;
     _store.set(_openSessionKey, null);
@@ -2428,6 +2444,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
         ..._replay.budget.snapshot(session.id),
         attrSessionId: session.id,
         attrSessionStartedAt: session.startedAtMs,
+        attrPreviousRun: true,
       },
     );
   }
@@ -2494,6 +2511,7 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
   }
 
   void _onSessionStart(SessionInfo session, bool resumed) {
+    _replay.budget.use(session.id);
     // What an earlier session left behind is not this one's context.
     if (!resumed) {
       _buffer.clear();
@@ -2533,6 +2551,10 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
         attributes: attributes,
       );
       _sessionEventSent(session, attributes);
+    } else if (session.previousActivityMs case final int previousActivityMs) {
+      // Keep the correlation id, but close the reported part before any
+      // activity or attributes from this opted-out launch can extend it.
+      _endStoredSession(session, previousActivityMs);
     }
     guarded('replay apply', () => _applyReplay(sessionId: session.id));
     _scheduleRefresh();
@@ -2557,6 +2579,10 @@ class TracewayClient with WidgetsBindingObserver implements RouterHooks {
     // Only session events carry traceway.session.started_at, as in the browser SDK: the server reads the
     // session's start from them and nothing else.
     final existing = record.attributes?.toMap() ?? const {};
+    if (record.eventName == eventSessionEnd &&
+        existing[attrPreviousRun]?.value == true) {
+      return true;
+    }
     _globalAttributes.forEach((key, value) {
       if (!existing.containsKey(key)) {
         record.addAttribute(OTel.attributeString(key, value));

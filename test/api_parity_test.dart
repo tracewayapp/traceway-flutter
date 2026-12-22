@@ -76,6 +76,19 @@ void main() {
       expect(Traceway.currentSessionId, isNull);
     });
 
+    test('disabling session reports keeps the id for other signals', () async {
+      final h = await startHarness(
+          options: const TracewayOptions(remoteConfig: false, sessions: false));
+      final id = Traceway.currentSessionId;
+      expect(id, isNotNull);
+      Traceway.captureMessage('correlated');
+      await Traceway.flush();
+      expect(attr(h.named(eventMessage).single, 'session.id'), id);
+      await Traceway.shutdown();
+      expect(h.named('session.start'), isEmpty);
+      expect(h.named('session.end'), isEmpty);
+    });
+
     test('passes through to the running client', () async {
       final h = await startHarness();
       await h.client.flush();

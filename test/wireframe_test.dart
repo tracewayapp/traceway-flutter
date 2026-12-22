@@ -694,6 +694,35 @@ void main() {
       expect(allText(screen), isNot(contains('hunter2')));
     });
 
+    testWidgets('editable text wraps and clips inside the visible field',
+        (tester) async {
+      final notes = TextEditingController(text: 'First\nSecond\nThird\nFourth');
+      final code = TextEditingController(text: 'a long single line input');
+      addTearDown(notes.dispose);
+      addTearDown(code.dispose);
+      await tester.pumpWidget(_app(Scaffold(
+        body: SizedBox(
+          width: 140,
+          child: Column(children: [
+            TextField(controller: notes, maxLines: 3),
+            TextField(controller: code),
+          ]),
+        ),
+      )));
+      final capture = WireframeCapture();
+      final masked = _capture(capture);
+      final field = withText(masked, '*****\n******\n*****\n******')!;
+      expect(field.attributes['class'], 't k');
+      expect(styleNumber(field, 'height'),
+          closeTo(3 * styleNumber(field, 'line-height'), 1));
+      expect(allText(masked), isNot(contains('Fourth')));
+
+      capture.maskAllInputs = false;
+      final plain = _capture(capture);
+      expect(withText(plain, notes.text)!.attributes['class'], 't k');
+      expect(withText(plain, code.text)!.attributes['class'], 't n k');
+    });
+
     testWidgets('maskAllInputs masks a read-only field; SelectableText is shown',
         (tester) async {
       final birth = TextEditingController(text: '1990-01-01');

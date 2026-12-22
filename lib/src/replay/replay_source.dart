@@ -80,3 +80,20 @@ class SessionRecordingPayload {
     this.pictures = const {},
   });
 }
+
+/// Only the wireframe recorder can trim inline pictures. Keep this out of
+/// the public [SessionRecordingPayload] interface implemented by video add-ons.
+final class WireframeRecordingPayload extends SessionRecordingPayload {
+  const WireframeRecordingPayload({
+    required super.clipId,
+    required super.events,
+    required super.startedAt,
+    required super.endedAt,
+    required super.approxBytes,
+    required super.pictures,
+    required this.omitPicture,
+  });
+
+  /// Removes all occurrences of a picture and returns the bytes saved.
+  final int Function(int id) omitPicture;
+}

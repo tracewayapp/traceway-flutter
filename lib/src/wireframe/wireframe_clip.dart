@@ -59,12 +59,31 @@ class WireframeClipInput {
 }
 
 class WireframeClip {
-  WireframeClip(this.events, this.bytes, this.isolate,
-      {this.pictures = const {}, this.omittedPictures = 0});
+  WireframeClip(
+    this.events,
+    this.bytes,
+    this.isolate, {
+    this.pictures = const {},
+    this.omittedPictures = 0,
+    this.styles = const {},
+  });
   final List<Map<String, Object?>> events;
 
   /// The pictures the events inline: picture id to encoded bytes.
   final Map<int, int> pictures;
+  final Map<int, List<Map<String, Object?>>> styles;
+
+  /// Drops every occurrence of a picture that no longer fits, returning
+  /// the reduction in the clip's measured JSON size.
+  int omitPicture(int id) {
+    var removed = 0;
+    for (final node in styles[id]!) {
+      final attrs = node['attributes'] as Map<String, Object?>;
+      removed += (attrs['_cssText'] as String).length;
+      node['attributes'] = {...attrs, '_cssText': ''};
+    }
+    return removed;
+  }
 
   /// How many pictures the session's image budget left out.
   final int omittedPictures;
@@ -196,6 +215,7 @@ WireframeClip assembleWireframeClip(WireframeClipInput input) {
   return WireframeClip(
       events, approxJsonLength(events), Isolate.current.debugName,
       pictures: cut ? const {} : budgeted.carried,
+      styles: cut ? const {} : budgeted.styles,
       omittedPictures: budgeted.omitted);
 }
 

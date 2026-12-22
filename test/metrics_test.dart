@@ -112,6 +112,7 @@ Recorded recorder({
   Map<String, Object?>? overlay,
   String? session = 'session-a',
   bool persistent = false,
+  bool deferUntilStart = false,
   List<int> statuses = const [],
   int Function()? now,
 }) {
@@ -140,6 +141,7 @@ Recorded recorder({
     store: () => store,
     scopeName: 'traceway-flutter',
     scopeVersion: 'test',
+    deferUntilStart: deferUntilStart,
     now: now,
   );
   return Recorded(r, bodies, store);
@@ -572,6 +574,23 @@ void main() {
       expect(decoded.sums, {'app.session': 1, 'app.crash': 1});
       expect(decoded.histograms.keys.toSet(),
           {'app.start.duration|start_type=cold', 'app.screen.ttid|screen=/'});
+    });
+
+    test('early metrics keep the dimensions supplied at the time of the call',
+        () async {
+      final r = recorder(deferUntilStart: true);
+      final plan = StringBuffer('trial');
+      final dims = <String, Object>{'plan': plan};
+      r.recorder.metric('checkout.duration', 420, dims);
+      r.recorder.count('cart.add', 2, dims);
+      plan.write('-expired');
+      dims['customer'] = 'another';
+      expect(r.recorder.aggregator.size, 0);
+      r.recorder.start();
+      addTearDown(r.recorder.stop);
+      await r.recorder.flush();
+      expect(r.decoded.histograms.keys, ['checkout.duration|plan=trial']);
+      expect(r.decoded.sums, {'cart.add|plan=trial': 2});
     });
 
     test('custom metrics keep to their names and two dimensions', () async {

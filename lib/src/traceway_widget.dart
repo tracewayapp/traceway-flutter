@@ -107,8 +107,8 @@ class Traceway extends StatefulWidget {
   /// starts (`await Traceway.ready` first).
   static String? getInstanceId() => TracewayClient.instance?.getInstanceId();
 
-  /// The current session's id (`session.id`); null before the SDK has
-  /// started or with sessions off.
+  /// The current session's id (`session.id`), or null before startup.
+  /// The id still correlates records when [TracewayOptions.sessions] is false.
   static String? get currentSessionId =>
       TracewayClient.instance?.currentSessionId;
 

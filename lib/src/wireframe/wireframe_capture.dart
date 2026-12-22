@@ -1015,9 +1015,13 @@ class WireframeCapture {
       // A SelectableText is shown, not a field; a read-only field is one.
       text = _mask(text, true);
     }
-    final css = _textCss(base, ro.preferredLineHeight, ro.textScaler,
-        ro.textAlign, ro.textDirection,
-        singleLine: ro.maxLines == 1, lineHeight: ro.preferredLineHeight);
+    // The line height describes one row, not the whole editable viewport.
+    // Keep a scrolled field's contents inside its visible bounds.
+    final css = _textCss(base, ro.size.height, ro.textScaler, ro.textAlign,
+        ro.textDirection,
+        singleLine: ro.maxLines == 1,
+        lineHeight: ro.preferredLineHeight,
+        clipped: ro.clipBehavior != Clip.none);
     s.out.add(_element(
       _id(element),
       _geometry(s.origin, t, ro.size) + css.$1,

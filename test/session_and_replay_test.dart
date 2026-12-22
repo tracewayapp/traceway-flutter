@@ -10,10 +10,10 @@ import 'package:traceway/src/persistence/state_store.dart';
 import 'package:traceway/src/replay/collection_budget.dart';
 import 'package:traceway/src/replay/recordings_transport.dart';
 import 'package:traceway/src/replay/replay_controller.dart';
-import 'package:traceway/src/replay/replay_source.dart';
 import 'package:traceway/src/session/session_manager.dart';
 import 'package:traceway/src/traceway_client.dart';
 import 'package:traceway/src/traceway_options.dart';
+import 'package:traceway/video.dart' show SessionRecordingPayload;
 
 import 'support.dart';
 
@@ -51,6 +51,27 @@ void main() {
       ];
       expect(posted, [session]);
       expect(source.running, isFalse);
+    });
+
+    test('a throttled last segment is not sent again after shutdown', () async {
+      final h = await startHarness(
+        options: const TracewayOptions(
+          remoteConfig: false,
+          screenCapture: true,
+          collection: {
+            'replay': {'mode': 'stream'}
+          },
+        ),
+        handler: (request) async => request.url.path.endsWith('/recordings')
+            ? http.Response('', 429, headers: {'retry-after': '1'})
+            : null,
+      );
+      h.client.replaySource = FakeReplaySource();
+      await h.client.shutdown();
+      expect(h.requestsTo('/api/recordings'), hasLength(1));
+      await Future<void>.delayed(const Duration(milliseconds: 1150));
+      expect(h.requestsTo('/api/recordings'), hasLength(1));
+      expect(h.client.replay.transport.pending, 0);
     });
   });
 
@@ -105,6 +126,71 @@ void main() {
       }
       expect(m.currentId, isNot(first));
       m.stop();
+    });
+
+    test('leaving after the idle timeout cannot revive the session', () {
+      final store = StateStore(null);
+      final m = manager(store)..start();
+      addTearDown(m.stop);
+      final first = m.currentId!;
+      final last = now;
+      now += defaultInactivityMs + 1; // Before the next periodic check.
+      m.leftForeground();
+      expect(m.currentId, isNull);
+      expect(store.get('session'), isNull);
+      expect(events, ['start:$first', 'end:$first@$last']);
+      m.markActivity();
+      expect(m.currentId, isNot(first));
+    });
+
+    test('a late check still ends an active session at its duration limit', () {
+      final m = manager(StateStore(null))..start();
+      addTearDown(m.stop);
+      final first = m.currentId!;
+      final limit = now + defaultMaxDurationMs;
+      for (var i = 0; i < 11; i++) {
+        now += 5 * 60000;
+        m.markActivity();
+      }
+      now = limit + 20000;
+      m.markActivity();
+      expect(events, [
+        'start:$first',
+        'end:$first@$limit',
+        'start:${m.currentId}',
+      ]);
+      expect(m.current!.startedAtMs, now);
+    });
+
+    test('a session saved ahead of the clock is not resumed', () {
+      final store = StateStore(null);
+      final first = manager(store)..start();
+      final id = first.currentId;
+      first.nextSegmentIndex();
+      first.stop();
+      now -= 600000;
+      final second = manager(store)..start();
+      addTearDown(second.stop);
+      expect(second.currentId, isNot(id));
+      expect(second.nextSegmentIndex(), 0);
+      expect(events, ['start:$id', 'start:${second.currentId}']);
+    });
+
+    test('a damaged segment counter cannot overwrite a saved recording', () {
+      for (final index in [-1, 0x100000000, 'broken', 1.5, null]) {
+        final store = StateStore(null);
+        store.set('session', {
+          'id': 'earlier',
+          'startedAtMs': now - 1000,
+          'lastActivityMs': now - 100,
+          if (index != null) 'segmentIndex': index,
+        });
+        final m = manager(store)..start();
+        addTearDown(m.stop);
+        expect(m.currentId, isNot('earlier'), reason: 'saved index $index');
+        expect(m.nextSegmentIndex(), 0);
+        expect(events.last, 'start:${m.currentId}');
+      }
     });
 
     test('a restart inside the inactivity window resumes the session', () {
@@ -272,6 +358,96 @@ void main() {
       expect(transport.pending, 0);
     });
 
+    testWidgets('a flush with new segments respects Retry-After', (tester) async {
+      var calls = 0;
+      final response = Completer<http.Response>();
+      final transport = RecordingsTransport(
+        url: 'https://h/api/recordings',
+        token: 'tok',
+        httpClient: MockClient(
+          (_) async => ++calls == 1
+              ? response.future
+              : http.Response('', 200),
+        ),
+      );
+      addTearDown(transport.discard);
+      transport.send([segment()]);
+      final uploading = transport.flush();
+      await tester.pump();
+      expect(calls, 1);
+      // Another clip and a background flush arrive during the request.
+      transport.send([segment()]);
+      final flushing = transport.flush();
+      response.complete(http.Response('', 429, headers: {'retry-after': '7'}));
+      await Future.wait([uploading, flushing]);
+      await transport.flush();
+      await tester.pump(const Duration(milliseconds: 6999));
+      expect(calls, 1);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(calls, 3);
+      expect(transport.sentSegments, 2);
+    });
+
+    testWidgets('Retry-After outlasts the final attempt of a failed batch',
+        (tester) async {
+      var calls = 0;
+      final transport = RecordingsTransport(
+        url: 'https://h/api/recordings',
+        token: 'tok',
+        retryDelaysMs: const [],
+        httpClient: MockClient((_) async => ++calls == 1
+            ? http.Response('', 429, headers: {'retry-after': '7'})
+            : http.Response('', 200)),
+      );
+      addTearDown(transport.discard);
+      transport.send([segment()]);
+      await transport.flush();
+      expect(transport.failedSegments, 1);
+      expect(transport.pending, 0);
+      transport.send([segment()]);
+      await transport.flush();
+      await tester.pump(const Duration(milliseconds: 6999));
+      expect(calls, 1);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(calls, 2);
+      expect(transport.sentSegments, 1);
+      expect(transport.pending, 0);
+    });
+
+    for (final inFlight in [false, true]) {
+      testWidgets(
+          'discard keeps Retry-After received ${inFlight ? 'after' : 'before'} '
+          'the settings change', (tester) async {
+        final response = Completer<http.Response>();
+        final requests = <http.Request>[];
+        final transport = RecordingsTransport(
+          url: 'https://h/api/recordings',
+          token: 'tok',
+          httpClient: MockClient((request) async {
+            requests.add(request);
+            return requests.length == 1 ? response.future : http.Response('', 200);
+          }),
+        );
+        transport.send([segment(), segment()]);
+        final upload = transport.flush();
+        await tester.pump();
+        expect(requests, hasLength(1));
+        if (inFlight) transport.discard();
+        response.complete(http.Response('', 503, headers: {'retry-after': '7'}));
+        await upload;
+        if (!inFlight) transport.discard();
+        expect(transport.pending, 0);
+        transport.send([segment()]);
+        await transport.flush();
+        await tester.pump(const Duration(milliseconds: 6999));
+        expect(requests, hasLength(1));
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(requests, hasLength(2));
+        expect(transport.sentSegments, 1);
+        expect(transport.pending, 0);
+      });
+    }
+
     test('keeps at most maxQueuedBytes waiting, dropping the oldest', () async {
       final transport = RecordingsTransport(
         url: 'https://h/api/recordings',
@@ -286,6 +462,36 @@ void main() {
       expect(transport.failedSegments, 3);
       await transport.flush();
       expect(transport.sentSegments, 2);
+    });
+
+    test('a retry cannot exceed the queue limit after a new upload arrives',
+        () async {
+      final response = Completer<http.Response>();
+      final started = Completer<void>();
+      final sizes = <int>[];
+      final transport = RecordingsTransport(
+        url: 'https://h/api/recordings',
+        token: 'tok',
+        maxQueuedBytes: 10,
+        httpClient: MockClient((request) async {
+          final body = jsonDecode(utf8.decode(gzip.decode(request.bodyBytes)));
+          sizes.add((body['segments'] as List).length);
+          if (sizes.length > 1) return http.Response('', 200);
+          started.complete();
+          return response.future;
+        }),
+      );
+      transport.send([segment(), segment()]); // Eight bytes in flight.
+      final first = transport.flush();
+      await started.future;
+      transport.send([segment()]); // Four more bytes.
+      response.complete(http.Response('', 503));
+      await first;
+      expect(transport.pending, 1);
+      expect(transport.failedSegments, 2);
+      await transport.flush();
+      expect(sizes, [2, 1]);
+      expect(transport.sentSegments, 1);
     });
 
     test('gives up after the retry budget, and at once on a permanent error',
@@ -388,6 +594,15 @@ void main() {
       expect(segment['sessionId'], 's1');
       expect(segment['segmentIndex'], 0);
       expect(segment.containsKey('exceptionId'), isFalse);
+    });
+
+    test('a video add-on can implement the 2.2 payload interface', () async {
+      final c = controller()
+        ..attach(_VideoSource())
+        ..apply(Mode.buffer, maxAgeMs: 600000);
+      expect(c.flush(30000, null), isTrue);
+      await c.drain();
+      expect(segments().single['events'], _VideoPayload('clip').events);
     });
 
     test('without a session or an exception there is nothing to attach to',
@@ -698,6 +913,110 @@ void main() {
       expect(segments().single['exceptionId'], 'e2');
     });
 
+    for (final detached in [false, true]) {
+      test(
+        'off and back on invalidates an unfinished clip (detached: $detached)',
+        () async {
+          final source = SlowReplaySource();
+          final c = controller()
+            ..attach(source)
+            ..apply(Mode.buffer, maxAgeMs: 600000);
+          expect(c.flush(30000, 'before'), isTrue);
+          final clears = source.clears;
+          if (detached) c.attach(null);
+          c.apply(Mode.off, maxAgeMs: 600000);
+          c.apply(Mode.buffer, maxAgeMs: 600000);
+          if (detached) c.attach(source);
+          source.release();
+          await c.drain();
+          expect(posts, isEmpty);
+          expect(c.hasReplayFor('s1'), isFalse);
+          expect(source.clears, greaterThan(clears));
+
+          now = now.add(const Duration(seconds: 60));
+          expect(c.flush(30000, 'after'), isTrue);
+          source.release();
+          await c.drain();
+          expect(segments().single['exceptionId'], 'after');
+        },
+      );
+    }
+
+    test(
+      'a late encode failure cannot retry on a replacement recorder',
+      () async {
+        final old = SlowReplaySource();
+        final replacement = FakeReplaySource();
+        final c = controller()
+          ..attach(old)
+          ..apply(Mode.buffer, maxAgeMs: 600000)
+          ..onInactive();
+        expect(c.flush(30000, 'before'), isTrue);
+        c.attach(replacement);
+        old
+          ..empty = true
+          ..release();
+        await c.drain();
+        c.onResumed();
+        await c.drain();
+        expect(replacement.captures, isEmpty);
+        expect(posts, isEmpty);
+        expect(c.hasReplayFor('s1'), isFalse);
+      },
+    );
+
+    test(
+      'a reattached recorder no longer has the old frames for a retry',
+      () async {
+        final source = FailingReplaySource()..failures = 1;
+        final c = controller()
+          ..attach(source)
+          ..apply(Mode.buffer, maxAgeMs: 600000)
+          ..onInactive();
+        expect(c.flush(30000, 'before'), isTrue);
+        c.attach(null);
+        c.attach(source);
+        await c.drain();
+        c.onResumed();
+        await c.drain();
+        expect(source.captures, hasLength(1));
+        expect(posts, isEmpty);
+      },
+    );
+
+    test('stricter privacy drops a clip waiting for its index to be saved',
+        () async {
+      final store = _DelayedStore();
+      final c = controller()
+        ..attach(FakeReplaySource())
+        ..apply(Mode.buffer, maxAgeMs: 600000);
+      c.budget.store = store;
+      expect(c.flush(30000, null), isTrue);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.saving, isTrue);
+      expect(c.transport.pending, 0);
+      c.dropUnsent();
+      store.release.complete();
+      await c.drain();
+      expect(posts, isEmpty);
+    });
+
+    test('stricter privacy drops a failed encode waiting for resume', () async {
+      final source = FailingReplaySource()..failures = 1;
+      final c = controller()
+        ..attach(source)
+        ..apply(Mode.buffer, maxAgeMs: 600000)
+        ..onInactive();
+      expect(c.flush(30000, 'before'), isTrue);
+      await c.drain();
+      expect(c.hasReplayFor('s1'), isTrue);
+      c.dropUnsent();
+      c.onResumed();
+      await c.drain();
+      expect(source.captures, hasLength(1));
+      expect(posts, isEmpty);
+    });
+
     test('a clip that encodes to nothing leaves the session without replay',
         () async {
       final source = SlowReplaySource()..empty = true;
@@ -883,6 +1202,51 @@ void main() {
       expect(posts, isEmpty);
     });
   });
+}
+
+class _VideoSource extends FakeReplaySource {
+  @override
+  Future<SessionRecordingPayload> captureRecording(
+    String clipId, {
+    DateTime? since,
+    DateTime? until,
+  }) async => _VideoPayload(clipId);
+}
+
+// An add-on implementing the exported interface should not need to know
+// how to remove pictures from a wireframe.
+class _VideoPayload implements SessionRecordingPayload {
+  _VideoPayload(this.clipId);
+  @override
+  final String clipId;
+  @override
+  final events = const [
+    {'type': 'flutter_video', 'data': 'AAECAw==', 'format': 'mp4'},
+  ];
+  @override
+  final pictures = const <int, int>{};
+  @override
+  int? get approxBytes => null;
+  @override
+  DateTime? get startedAt => null;
+  @override
+  DateTime? get endedAt => null;
+}
+
+class _DelayedStore extends StateStore {
+  _DelayedStore() : super(null);
+  final release = Completer<void>();
+  bool saving = false;
+
+  @override
+  bool get persistent => true;
+
+  @override
+  Future<void> flush() async {
+    saving = true;
+    await super.flush();
+    await release.future;
+  }
 }
 
 /// Encodes only when told to, like a device too slow for its encoder.
