@@ -1,3 +1,7 @@
+## 2.3.1 — 2026-12-31
+
+- Compatible with traceway 2.3.1.
+
 ## 2.3.0 — 2026-12-22
 
 - Compatible with traceway 2.3.0.

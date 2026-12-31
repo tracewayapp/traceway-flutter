@@ -1,3 +1,7 @@
+## 2.3.1 — 2026-12-31
+
+- **Obfuscated builds on Dart 3.14 (Flutter 3.50)**: errors no longer carry the renamed class (`Gya:`) in front of the message and as `exception.type`, which split an issue into a new one with every release. Reading the frames as source lines also needs a Traceway server that knows the new `_kDartSnapshotText` name.
+
 ## 2.3.0 — 2026-12-22
 
 - **Replay recovery, consent & delivery**: persist segment indices before upload so immediate restarts never overwrite segment 0; enforce upload queue limits and Retry-After delays (capped at one day) across flushes and policy changes; prevent post-shutdown retries; fix multiline masked input wrapping and clip image budget checks.
