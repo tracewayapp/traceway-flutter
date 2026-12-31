@@ -10,7 +10,10 @@ final _packageFramePattern = RegExp(
   r'^((?:package|dart|file|https?|org-dartlang-[a-z-]+):\S+)(?: (\d+)(?::(\d+))?)?\s+(\S.*)$',
 );
 
-final _nonSymbolicFramePattern = RegExp(r'SnapshotInstructions\+0x');
+/// Dart 3.14 names its one section `_kDartSnapshotText`; before it there were
+/// `_kDartIsolateSnapshotInstructions` and `_kDartVmSnapshotInstructions`.
+final _nonSymbolicFramePattern =
+    RegExp(r'_kDart\w*Snapshot(?:Instructions|Text)\+0x');
 final _buildIdPattern = RegExp(r"build_id:\s*'([0-9a-fA-F]+)'");
 
 bool isNonSymbolicTrace(String raw) => _nonSymbolicFramePattern.hasMatch(raw);
