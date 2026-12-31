@@ -137,6 +137,23 @@ void main() {
       expect(attr(start, 'session.id'), attr(record, 'session.id'));
     });
 
+    test('an obfuscated Dart 3.14 error is headed by its message, not its class',
+        () async {
+      const trace = "build_id: '0572fe4271f97c3eb5bd560daa8303c9'\n"
+          '    #00 abs 000000010a1e2787 virt 00000000001c2787 '
+          '_kDartSnapshotText+0x1be787';
+      final h = await startHarness();
+      h.client.captureException(
+          StateError('no ad'), StackTrace.fromString(trace));
+      await h.client.flush();
+      final record = h.named('exception').single;
+      expect(attr(record, 'exception.type'), isNull);
+      expect(attr(record, 'exception.message'), 'Bad state: no ad');
+      expect(attr(record, 'exception.stacktrace'), trace);
+      expect(attr(record, 'flutter.build_id'),
+          '0572fe4271f97c3eb5bd560daa8303c9');
+    });
+
     test('messages are sent at once and do not flush the buffer', () async {
       final h = await startHarness();
       h.client.recordLog('kept');
